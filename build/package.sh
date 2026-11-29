@@ -78,13 +78,23 @@ package_linux() {
   if command -v rustup >/dev/null 2>&1; then
     rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
   fi
-  # v1.0 加固起引入 rustls（ring 含 C 代码）：musl 交叉编译需要 musl-gcc。
-  # CI 已自动安装 musl-tools；本机缺失时给出明确指引（cc 报错会深得多）。
-  if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 && [ -z "$CC_x86_64_unknown_linux_musl" ]; then
-    echo "✗ 缺少 musl 交叉 C 编译器（rustls 的 ring 后端需要）。任选其一："
-    echo "    sudo apt-get install -y musl-tools        # 方式一：系统包"
-    echo "    export CC_x86_64_unknown_linux_musl='zig cc -target x86_64-linux-musl'  # 方式二：已有 zig"
-    exit 1
+  # v1.0 加固起引入 rustls（ring 含 C 代码）：musl 交叉编译需要一个 musl C 编译器。
+  # 依次找：系统包的 x86_64-linux-musl-gcc → 环境变量 CC_x86_64_unknown_linux_musl →
+  # PATH 上名为 zig-musl-cc 的包装器（内容形如
+  #   exec "$HOME/tools/zig/zig" cc --target=x86_64-linux-musl "$@"）。都没有时给出明确指引
+  # （cc 的报错会深得多）。环境变量没设过时必须写成取默认值的形式：脚本开了 set -u，
+  # 直接展开未定义的变量会在给出指引之前就以 "parameter not set" 退出（本机踩过）。
+  if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 && [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
+    if command -v zig-musl-cc >/dev/null 2>&1; then
+      CC_x86_64_unknown_linux_musl=$(command -v zig-musl-cc)
+      export CC_x86_64_unknown_linux_musl
+      echo ">> musl C 编译器：$CC_x86_64_unknown_linux_musl"
+    else
+      echo "✗ 缺少 musl 交叉 C 编译器（rustls 的 ring 后端需要）。任选其一："
+      echo "    sudo apt-get install -y musl-tools        # 方式一：系统包"
+      echo "    export CC_x86_64_unknown_linux_musl='zig cc -target x86_64-linux-musl'  # 方式二：已有 zig"
+      exit 1
+    fi
   fi
   echo ">> 构建 Linux musl 静态二进制（server / tray / cli）…"
   cargo_build --target x86_64-unknown-linux-musl
