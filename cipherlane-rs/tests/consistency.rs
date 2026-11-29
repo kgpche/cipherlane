@@ -5,7 +5,7 @@
 //!   1) Cargo.toml [package].version == README / README.zh-CN 版本徽章
 //!   2) Rust `include_bytes!` 内嵌资源 ↔ public/ 文件（存在、无遗漏、无多余）
 //!   3) 三个 bin 声明与源文件存在
-//!   4) 五个 Rust 测试目标存在（crypto / protocol / cli / browser / consistency）
+//!   4) 六个 Rust 测试目标存在（crypto / protocol / cli / browser / consistency / packaging）
 //!   5) 产品、构建、CI、文档命令块中无 Node/npm/旧 Node 实现残留
 //!   6) build/package.sh 里 `$变量名` 不紧跟非 ASCII 字符（macOS 自带 bash 3.2 的解析坑）
 //!
@@ -322,8 +322,9 @@ fn required_bins_declared_and_sources_exist() {
 #[test]
 fn rust_test_targets_exist() {
     let tests_dir = crate_root().join("tests");
-    // screenshots 是 #[ignore] 的文档维护工具，同样应存在（被误删不会被发现）
-    for name in ["crypto", "protocol", "cli", "browser", "consistency", "screenshots"] {
+    // screenshots 是 #[ignore] 的文档维护工具，同样应存在（被误删不会被发现）；
+    // packaging 只在 Linux 上有用例（deb 只发 Linux），其余平台是空目标
+    for name in ["crypto", "protocol", "cli", "browser", "consistency", "packaging", "screenshots"] {
         let path = tests_dir.join(format!("{name}.rs"));
         assert!(
             path.is_file(),

@@ -114,11 +114,11 @@ package_linux() {
   cp logo/02-shield-lane.svg "$DEBROOT/usr/share/icons/hicolor/scalable/apps/cipherlane.svg"
   cp logo/02-shield-lane-stopped.svg "$DEBROOT/usr/share/icons/hicolor/scalable/apps/cipherlane-stopped.svg"
 
-  # 桌面启动器：未运行则后台启动（带会话停机令牌），随后打开控制面板
+  # 桌面启动器：服务未运行则后台启动，托盘不在则拉起托盘，随后打开传输主页
   mkdir -p "$DEBROOT/usr/lib/cipherlane"
   cat > "$DEBROOT/usr/lib/cipherlane/cipherlane-app" << 'APP'
 #!/bin/sh
-# cipherlane 桌面启动器：未运行则后台启动，随后打开传输主页。
+# cipherlane 桌面启动器：服务未运行则后台启动，托盘不在则一并拉起，随后打开传输主页。
 # 职责边界：这里只负责"传输主页"，且必须开局域网地址（回环 origin 会与 LAN origin
 # 裂成两个身份，页面内链接/二维码也以 LAN 为准）；管理面板 /panel 只在回环打开、
 # 只经托盘进入。启动不带停机令牌——留给托盘 adopt 接管（否则托盘 409 变只读）。
@@ -131,9 +131,9 @@ public_base() {
   lan=$(version_json | sed -n 's/.*"lan":"\([0-9][0-9.]*\)".*/\1/p')
   if [ -n "$lan" ]; then echo "http://$lan:$PORT"; else echo "$LOCAL"; fi
 }
+# 日志写用户态 XDG 目录：/var/log 普通用户无权创建,曾导致服务器静默不启动
+LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/cipherlane"
 if ! probe; then
-  # 日志写用户态 XDG 目录：/var/log 普通用户无权创建,曾导致服务器静默不启动
-  LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/cipherlane"
   mkdir -p "$LOGDIR"
   PORT="$PORT" nohup /usr/bin/cipherlane >>"$LOGDIR/app.log" 2>&1 &
   for i in $(seq 1 50); do probe && break; sleep 0.2; done
@@ -142,6 +142,16 @@ if ! probe; then
     if command -v zenity >/dev/null 2>&1; then zenity --error --title cipherlane --text "$MSG" 2>/dev/null; fi
     exit 1
   fi
+fi
+# 托盘平时随登录自启动，但只在那一次被拉起：手动「退出托盘」或它异常结束之后，桌面上
+# 没有别的入口能把它找回来（应用列表里没有托盘项；重新登录前图标一直缺席，升级安装包
+# 也不会替你重启它）。所以每次点开应用都确保它在跑——已有实例就什么都不做。
+# 托盘管的是同一个端口；没有 pgrep、或没装托盘时跳过这一步（宁可没有托盘，也不冒
+# 拉出第二个实例的风险：pgrep 不存在时它同样报"没找到"，不能当成"托盘不在"）。
+if command -v pgrep >/dev/null 2>&1 && command -v cipherlane-tray >/dev/null 2>&1 \
+   && ! pgrep -x cipherlane-tray >/dev/null 2>&1; then
+  mkdir -p "$LOGDIR"
+  PORT="$PORT" nohup cipherlane-tray >>"$LOGDIR/app.log" 2>&1 &
 fi
 exec xdg-open "$(public_base)/"
 APP

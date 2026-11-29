@@ -188,3 +188,23 @@ RFC1918 地址，而 `main()` 只枚举一次。托盘 / 启动器打开的是 `
 - 顺带：`cipherlane --version` / `cipherlane-cli --version`（`-V`）；CLI 用法标题版本号
   取自 `Cargo.toml`；worker 线程一个都起不来时不再静默（退出并报错）。
 
+## v1.0.2：托盘找得回来（2026-11-29）
+
+用户装完 v1.0.1 后发现"状态栏没有显示"。查 journal：托盘在 11-24 19:18:00 就退出了——
+它拉起的服务与它同一秒消失（两者同属一个 app scope，scope 在那一刻结束），没有 panic /
+coredump / OOM，对应托盘菜单的「退出（关闭服务并退出托盘）」。托盘只由
+`/etc/xdg/autostart` 在登录时拉起一次，之后用户一直用桌面启动器起服务器（启动器不管
+托盘），机器又没有重新登录，所以图标缺席了五天，直到升级时才被注意到——与 v1.0.1 无关。
+
+- **修法**（`build/package.sh` 里的 `cipherlane-app`）：打开主页之前 `pgrep -x cipherlane-tray`，
+  没有就 `PORT="$PORT" nohup cipherlane-tray` 拉起来（输出进 `app.log`）；已有实例不动。
+  `command -v pgrep` / `command -v cipherlane-tray` 任一不成立就整步跳过——pgrep 不存在时
+  它的退出码同样是"没找到"，不能当成"托盘不在"。
+- **测试**：新增 `tests/packaging.rs`（仅 Linux，3 个用例）——从 `build/package.sh` 里原样
+  抽出启动器正文交给 `/bin/sh` 真跑，PATH 上只有替身（curl / pgrep / cipherlane-tray /
+  xdg-open）和三个真命令（sed / nohup / mkdir），不碰真实的服务器、托盘、浏览器。变异
+  验证 7 种（整段删除 / 去掉 pgrep 检查 / 去掉托盘程序检查 / 不传端口 / 托盘输出不进日志 /
+  恒不拉起 / 恒拉起）各有用例会失败。
+- **没动的**：`/api/adopt` 在服务已持有令牌时返回 409。托盘被单独杀掉（不是经菜单退出）而
+  服务还在时，服务一直留着旧令牌，新托盘只能只读，直到服务重启（已写进 README FAQ）。
+  升级时正在跑的托盘继续用旧二进制到下次登录（只是"关于"里的版本号旧）。

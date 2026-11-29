@@ -10,7 +10,7 @@
 
 [English](README.md) | 简体中文
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.1-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2079-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.2-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2082-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -184,6 +184,9 @@ CLI 为原生二进制（`cipherlane-cli`），无需任何运行时。
 **开机后托盘显示"运行中"，但别的设备连不上、本机点托盘图标也打不开主页？**
 v1.0.0 及更早版本的开机竞态：服务由 systemd 在开机时拉起，比 Wi-Fi 先启动，启动那一刻找不到局域网地址，于是只绑定了 `127.0.0.1`，之后也不会再补。v1.0.1 起服务会自动补绑后到的网卡地址（最迟 1 秒），不需要重启。旧版本的临时办法：托盘菜单 → 停止服务 → 再点一次启动。判断当前是哪种情况：`ss -tlnp | grep 7777` 只看到 `127.0.0.1:7777` 就是没绑上；v1.0.1 起重启后 `journalctl -b -u cipherlane | grep '→'` 能看到 Wi-Fi 连上之后补上的那一行。
 
+**托盘图标不见了（退出过托盘，或者升级安装之后）？**
+托盘只由登录自启动项拉起一次，之后没有任何入口会再启动它：桌面启动器只管服务，应用列表里也没有托盘项，安装新版本的包同样不会重启它。所以从托盘菜单退出之后，到下次登录之前图标都回不来。v1.0.2 起，在应用列表里点 cipherlane 时如果托盘没在跑，会顺手把它拉起来（已经在跑的不动）。v1.0.1 及更早：注销后重新登录。如果新出现的托盘显示"服务由其他管理者持有"、不能停止服务，说明之前管着服务的那个托盘是被单独杀掉的（没有经菜单退出），服务会一直留着它的令牌，重启服务即可清除。
+
 **在 ZCode / Electron 等嵌入式浏览器里弹窗不生效？**
 部分嵌入式 webview 的 `alert/confirm` 与文件保存器不可用，属宿主限制。正式使用建议系统浏览器（Chrome / Edge / Safari）。
 
@@ -229,7 +232,7 @@ cipherlane/
 ```bash
 cargo build --release --manifest-path cipherlane-rs/Cargo.toml                    # release 构建
 cargo test  --release --manifest-path cipherlane-rs/Cargo.toml                    # 全部套件
-cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test protocol    # 单个套件：crypto / protocol / cli / browser / consistency
+cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test protocol    # 单个套件：crypto / protocol / cli / browser / consistency / packaging
 cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshots -- --ignored  # 重新生成 docs/screenshots（需 Chrome）
 ```
 
@@ -238,9 +241,14 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 - **cli**：真实子进程端到端——`cipherlane-cli` ↔ Rust 服务器：单文件/目录递归批量（嵌套·中文·空文件·隐藏项跳过）/多路径混合/文本/SIGKILL 续传，字节级比对
 - **browser**：Rust CDP 客户端驱动真实无头 Chrome 的端到端冒烟（双页收发、错误路径、Worker 池断言）；无 Chrome 时自动跳过
 - **consistency**：README 徽章 ↔ `Cargo.toml` 版本、`include_bytes!` ↔ `public/`、必需 bin 与测试目标，以及对产品代码/构建脚本/CI/README 命令块的零 Node 守卫
+- **packaging**（仅 Linux）：真跑 deb 里随包分发的桌面启动器——从 `build/package.sh` 原样抽出正文交给 `/bin/sh`，PATH 上全是替身命令（不碰真实的服务器、托盘和浏览器）：托盘不在时拉起、已在跑时不重复拉、没有 `pgrep` / 托盘程序时静默跳过
 
 ## 更新日志
 
+**v1.0.2**（2026-11-29，托盘图标找得回来）
+- **修复：托盘退出之后，到下次登录之前没有任何办法把图标找回来。** 托盘只由登录自启动项拉起一次，之后没有任何东西会再启动它——桌面启动器只管服务，应用列表里没有托盘项，安装新版本的包也不会重启它。在托盘菜单里点过"退出"之后图标就一直不在了；开发机上它消失了五天，直到安装 v1.0.1 时才被发现。现在在应用列表里点 cipherlane 会顺便确保托盘在跑：没有托盘进程就按同一个端口把它拉起来（照常接管在跑的服务），已经在跑的托盘不动。系统里没有 `pgrep` 或没有托盘程序时跳过这一步，宁可没有托盘也不冒险拉出第二个
+- 测试：新增 `packaging` 套件（仅 Linux），用替身命令真跑 `build/package.sh` 里的启动器脚本——托盘不在时拉起、已在跑时不重复拉、没有 `pgrep` / 托盘程序时静默跳过
+- 升级：`sudo dpkg -i cipherlane_1.0.2_amd64.deb`。启动器是脚本，装完立即生效，不需要重启任何东西。已经在跑的托盘会继续用旧的二进制（"关于"里的版本号是旧的）直到下次登录，仅此而已
 **v1.0.1**（2026-11-24，开机后局域网连不上）
 - **修复：开机后服务只监听回环，别的设备连不上。** 服务由 systemd 在开机时拉起，几乎总是早于 Wi-Fi 认证 + DHCP，而旧版只在启动那一刻枚举一次网卡地址——于是每次开机都只绑定了 `127.0.0.1`：进程在跑、托盘显示"运行中"，但局域网里的设备连不上，托盘 / 桌面启动器打开的局域网地址也没人应答（本机三次开机的 journal 都是这个现象）。笔记本换 Wi-Fi、休眠唤醒后 DHCP 给了新地址，是同一个问题。现在服务持续维护监听地址：巡检线程每 1 秒、以及每次 `/api/version`，重新枚举网卡地址并补上监听；`/api/version` 的 `lan` 提示只认真正在监听的地址，所以开机后第一次点开主页就是通的。显式 `HOST=` 仍是"只监听该地址"。为此所有监听地址改为共用一组工作线程（每多一个地址只多 1 条线程；总数 256，少于过去三个地址各 128 个）
 - **修复：显式 `HOST=127.0.0.1` 时 `lan` 提示指向没人监听的地址**（回环页面拼出的链接 / 二维码 / 启动器地址都打不开）

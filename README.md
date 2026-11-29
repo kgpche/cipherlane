@@ -10,7 +10,7 @@ Send device-to-device (X25519 key agreement) or via shareable links. Content sta
 
 English | [简体中文](README.zh-CN.md)
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.1-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2079-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.2-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2082-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -185,6 +185,9 @@ All devices must be on the **same Wi-Fi/subnet**; check that the OS firewall all
 **After a reboot the tray says "running", but other devices can't connect and clicking the tray icon doesn't open the page?**
 A boot race in v1.0.0 and earlier: systemd starts the service before Wi-Fi is up, it finds no LAN address at that moment and binds only `127.0.0.1`, never catching up. Since v1.0.1 the service binds LAN addresses as they arrive (within about a second) — no restart needed. Workaround for older versions: tray menu → stop the service → click the tray icon to start it again. To tell which situation you are in: `ss -tlnp | grep 7777` showing only `127.0.0.1:7777` means it is not bound; on v1.0.1 `journalctl -b -u cipherlane | grep '→'` shows the LAN line appearing once Wi-Fi connects.
 
+**The tray icon is gone (after quitting the tray, or after upgrading)?**
+The tray is started once, at login, by its autostart entry — nothing else ever started it again. Quitting it from its menu therefore left no way back before the next login: the desktop launcher only managed the service, the app list has no tray entry, and installing a newer package does not restart it. Since v1.0.2, clicking cipherlane in the app list also starts the tray when it is not running (one that is already running is left alone). On v1.0.1 and earlier: log out and back in. If the tray shows "managed by someone else (systemd / another tray)" and cannot stop the service, the tray that managed it was killed without stopping it — the service keeps that tray's token until it is restarted.
+
 **Popups don't work in ZCode / Electron embedded browsers?**
 Some embedded webviews lack `alert/confirm` and file savers — a host limitation. Use a real browser (Chrome / Edge / Safari) for serious work.
 
@@ -230,7 +233,7 @@ Everything — including the browser suite — runs under `cargo test`; the repo
 ```bash
 cargo build --release --manifest-path cipherlane-rs/Cargo.toml                    # release build
 cargo test  --release --manifest-path cipherlane-rs/Cargo.toml                    # all suites
-cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test protocol    # one suite: crypto / protocol / cli / browser / consistency
+cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test protocol    # one suite: crypto / protocol / cli / browser / consistency / packaging
 cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshots -- --ignored  # regenerate docs/screenshots (needs Chrome)
 ```
 
@@ -239,9 +242,14 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 - **cli**: real-subprocess end-to-end against `cipherlane-cli` + the Rust server — single file / recursive directory batch (nested · CJK names · empty files · hidden entries skipped) / mixed paths / text / SIGKILL-resume, byte-level comparison
 - **browser**: a Rust CDP client drives a real headless Chrome (two-page send/receive, error paths, worker-pool assertion); auto-skips when no Chrome is available
 - **consistency**: README badges ↔ `Cargo.toml` version, `include_bytes!` ↔ `public/`, required bins and test targets, plus a zero-Node guard over product code, build scripts, CI workflows and README command blocks
+- **packaging** (Linux only): runs the desktop launcher shipped in the deb — extracted verbatim from `build/package.sh` and executed under `/bin/sh`, with stand-in commands on `PATH` (no real service, tray or browser is touched): the tray is started when missing, not started a second time, and the step is skipped quietly without `pgrep` or the tray binary
 
 ## Changelog
 
+**v1.0.2** (2026-11-29, the tray icon can be brought back)
+- **Fixed: once the tray had been quit there was no way to get its icon back before the next login.** The tray is started once, at login, by its autostart entry and nothing else ever started it again — the desktop launcher only managed the service, the app list has no tray entry and installing a newer package does not restart it. After "Quit" in the tray menu the icon simply stayed away; on the dev machine it was gone for five days and only noticed when the v1.0.1 upgrade was installed. Clicking cipherlane in the app list now also makes sure the tray is running: when no tray process exists it is started with the same port and takes over the running service as usual; a tray that is already running is left untouched. The step is skipped when `pgrep` or the tray binary is missing rather than risking a second tray
+- Tests: new `packaging` suite (Linux) runs the real launcher script from `build/package.sh` against stand-in commands — the tray is started when missing, not started a second time, and the step is skipped quietly without `pgrep` or the tray binary
+- Upgrading: `sudo dpkg -i cipherlane_1.0.2_amd64.deb`. The launcher is a script, so the new behaviour is active as soon as the package is installed — nothing to restart. A tray that is already running keeps its old binary (and the old version number under "About") until the next login; that is all it is
 **v1.0.1** (2026-11-24, unreachable from the LAN after boot)
 - **Fixed: after boot the service only listened on loopback, so other devices could not connect.** systemd starts the service at boot, almost always before Wi-Fi has authenticated and got a DHCP lease, and the old code enumerated interface addresses exactly once at startup — so on every boot it bound only `127.0.0.1`: the process was running and the tray said "running", but devices on the LAN could not connect and the LAN address opened by the tray / desktop launcher had nobody answering (the journal of all three recorded boots on the dev machine shows exactly this). Joining a different Wi-Fi or resuming from sleep with a new lease is the same problem. The service now maintains its listeners continuously: a watcher thread every second — and every `/api/version` call — re-enumerates interface addresses and binds the new ones; the `lan` hint in `/api/version` only ever names an address that is really being listened on, so the first click on the homepage after boot works. An explicit `HOST=` still means "listen on that address only". All listeners now share one worker pool (one extra thread per address; 256 in total, fewer than the old 128 per address × 3)
 - **Fixed: with an explicit `HOST=127.0.0.1` the `lan` hint pointed at an address nobody listened on** (links, QR codes and the launcher address built from a loopback page could not be opened)
