@@ -75,6 +75,12 @@ function fmtEta(remainBytes, bps) {
 function fmtFpGrouped(fp) {
   return fp.replace(/(.{4})(?=.)/g, '$1 ')
 }
+function fmtFpDisplay(fp) {
+  return fmtFpGrouped(fp.slice(0, 16)) + ' · ' + fmtFpGrouped(fp.slice(16))
+}
+function fmtFpShort(fp) {
+  return '#' + fp.slice(0, 4) + '…' + fp.slice(-4)
+}
 const uiToast = (() => {
   let timer = null
   return (msg, cls = '', ms = 3200) => {
@@ -916,28 +922,22 @@ function renderDevices() {
   empty.hidden = all.length > 0 && others.length > 0
   if (all.length > 0 && others.length === 0) empty.textContent = `没有匹配「${deviceFilter.trim()}」的设备`
   else empty.textContent = '同一局域网的设备打开本页后会出现在这里；点击选中即可直发，无需传递链接。'
+  const CHECK_SVG = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.2 8.5 6.5 11.8 12.8 4.6"/></svg>'
   for (const d of others) {
     const changed = known[d.ip] && known[d.ip] !== d.pub
+    const fullFp = fpOf(d.pub)
+    const nameTxt = d.name || '未命名设备'
     const card = document.createElement('button')
     card.type = 'button'
     card.className = 'device' + (d.ip === selectedIp ? ' selected' : '') + (changed ? ' fp-changed' : '')
     card.setAttribute('aria-pressed', d.ip === selectedIp ? 'true' : 'false')
-    card.innerHTML = `${avatarSvg(d.ip, 36)}<span class="d-name"></span><span class="d-sub${changed ? ' warn' : ''}"></span>`
-    card.querySelector('.d-name').textContent = d.name || '未命名设备'
-    const sub = card.querySelector('.d-sub')
-    if (changed) {
-      // 变化警示占满副行:变化后的指纹无比对意义,提示本身就比指纹重要
-      sub.textContent = '⚠ 公钥已变化'
-    } else {
-      const ipEl = document.createElement('span')
-      ipEl.className = 'd-ip'
-      ipEl.textContent = d.ip
-      const fpEl = document.createElement('span')
-      fpEl.className = 'd-fp'
-      fpEl.textContent = '#' + fpOf(d.pub)
-      fpEl.title = '公钥指纹（与对方页面显示的比对，防调包）'
-      sub.append(ipEl, fpEl)
-    }
+    card.title = changed
+      ? `${nameTxt} (${d.ip}) · ⚠ 公钥已变化\n新安全码：${fmtFpDisplay(fullFp)}`
+      : `${nameTxt} (${d.ip})\n完整安全码：${fmtFpDisplay(fullFp)}`
+    card.innerHTML = `${avatarSvg(d.ip, 36)}<span class="d-body"><span class="d-name"></span><span class="d-ip"></span><span class="d-fp${changed ? ' warn' : ''}"></span></span><span class="d-check" aria-hidden="true">${CHECK_SVG}</span>`
+    card.querySelector('.d-name').textContent = nameTxt
+    card.querySelector('.d-ip').textContent = d.ip
+    card.querySelector('.d-fp').textContent = changed ? '⚠ 公钥已变化' : fmtFpShort(fullFp)
     card.onclick = () => {
       pendingSelectIp = null
       selectedIp = selectedIp === d.ip ? null : d.ip
@@ -981,6 +981,28 @@ function updateModeHint() {
   if (dev) {
     const b = $('#mode-hint').querySelector('b')
     b.textContent = (dev.name || '未命名设备') + ' (' + dev.ip + ')'
+  }
+  const bar = $('#selected-target')
+  if (!bar) return
+  bar.hidden = !dev
+  if (!dev) return
+  const known = knownPubs.load()
+  const changed = !!(known[dev.ip] && known[dev.ip] !== dev.pub)
+  const fullFp = fpOf(dev.pub)
+  bar.classList.toggle('warn', changed)
+  $('#st-name').textContent = dev.name || '未命名设备'
+  $('#st-ip').textContent = dev.ip
+  $('#st-fp-label').textContent = changed ? '⚠ 公钥已变化 · 新安全码' : '安全码'
+  const fpEl = $('#st-fp')
+  fpEl.textContent = fmtFpDisplay(fullFp)
+  fpEl.onclick = async () => {
+    const ok = await copyText('#' + fullFp)
+    uiToast(ok ? `已复制对方指纹：${fmtFpDisplay(fullFp)}` : '复制指纹失败', ok ? 'ok' : 'err', 4000)
+  }
+  $('#st-clear').onclick = () => {
+    pendingSelectIp = null
+    selectedIp = null
+    renderDevices()
   }
 }
 

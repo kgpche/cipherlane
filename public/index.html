@@ -54,6 +54,20 @@
     <div id="devices-wrap" class="devices-wrap">
       <div id="devices" class="devices"></div>
     </div>
+    <div id="selected-target" class="selected-target" hidden>
+      <div class="st-main">
+        <div class="st-line">
+          <span class="st-badge">直发目标</span>
+          <b id="st-name"></b>
+          <span id="st-ip" class="dim"></span>
+        </div>
+        <div class="st-fp-row">
+          <span id="st-fp-label" class="dim">安全码</span>
+          <span id="st-fp" class="fp fp-click" title="点击复制对方完整 128bit 公钥指纹（与对方名片核对，防调包）"></span>
+        </div>
+      </div>
+      <button id="st-clear" type="button" class="link-btn st-clear" title="取消选中，切回链接模式">取消</button>
+    </div>
     <p id="devices-empty" class="hint">同一局域网的设备打开本页后会出现在这里；点击选中即可直发，无需传递链接。</p>
 
     <div id="drop" class="drop">

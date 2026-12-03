@@ -2429,23 +2429,41 @@ fn t24_me_qr_modal_and_auto_select() {
   refreshDevices = async () => {}
   const searchAfterLoad = location.search
   const kp = X25519.genKey()
-  deviceCache.push({ ip: '10.88.9.9', id: 'pc9', name: '目标电脑', pub: toB64(kp.pk) })
+  deviceCache.push({ ip: '10.88.9.9', id: 'pc9', name: '目标电脑超长名称测试-MacBookPro', pub: toB64(kp.pk) })
   renderDevices()
   const firstSelected = selectedIp
-  const cardSelected = !!document.querySelector('.device.selected')
-  // 手动点击取消选中，再重渲染：不应重新强制选中
-  document.querySelector('.device.selected').click()
+  const card = document.querySelector('.device.selected')
+  const cardSelected = !!card
+  const shortFp = card ? card.querySelector('.d-fp').textContent : ''
+  const targetBarVisible = !document.querySelector('#selected-target').hidden
+  const fullFpShown = document.querySelector('#st-fp').textContent.replace(/[^0-9a-f]/gi, '')
+  const expectedFp = fpOf(toB64(kp.pk))
+  // 通过安全条的「取消」按钮取消选中，再重渲染：不应重新强制选中，且安全条应隐藏
+  document.querySelector('#st-clear').click()
   const afterDeselect = selectedIp
+  const targetBarHiddenAfter = document.querySelector('#selected-target').hidden
   renderDevices()
   const afterRerender = selectedIp
-  return { searchAfterLoad, firstSelected, cardSelected, afterDeselect, afterRerender }
+  return {
+    searchAfterLoad, firstSelected, cardSelected, shortFp,
+    targetBarVisible, fullFpMatch: fullFpShown === expectedFp,
+    afterDeselect, targetBarHiddenAfter, afterRerender,
+  }
 })()"##,
     );
     assert_eq!(auto_sel["searchAfterLoad"].as_str(), Some(""), "加载后应立即清理地址栏 ?to= 参数: {auto_sel}");
     assert_eq!(auto_sel["firstSelected"].as_str(), Some("10.88.9.9"), "目标上线后应自动选中: {auto_sel}");
     assert_eq!(auto_sel["cardSelected"].as_bool(), Some(true), "设备卡片应处于 selected 状态: {auto_sel}");
-    assert!(auto_sel["afterDeselect"].is_null(), "手动点击应取消选中: {auto_sel}");
+    assert!(
+        auto_sel["shortFp"].as_str().unwrap_or("").starts_with('#')
+            && auto_sel["shortFp"].as_str().unwrap_or("").contains('…'),
+        "紧凑设备卡片应展示精简指纹 #xxxx…xxxx: {auto_sel}"
+    );
+    assert_eq!(auto_sel["targetBarVisible"].as_bool(), Some(true), "选中设备时安全条应显示: {auto_sel}");
+    assert_eq!(auto_sel["fullFpMatch"].as_bool(), Some(true), "安全条应展示完整 32 位 128bit 指纹: {auto_sel}");
+    assert!(auto_sel["afterDeselect"].is_null(), "点击取消应取消选中: {auto_sel}");
+    assert_eq!(auto_sel["targetBarHiddenAfter"].as_bool(), Some(true), "取消选中后安全条应隐藏: {auto_sel}");
     assert!(auto_sel["afterRerender"].is_null(), "取消后再次刷新不得反复强制选中: {auto_sel}");
 
-    ok("首页扫码访问弹窗（回环纠偏/?to= 自动选中/地址栏清理/新设备上线实时反馈/Esc 关闭）全绿");
+    ok("首页扫码访问弹窗 + 紧凑横向胶囊卡与选中安全码条全绿");
 }

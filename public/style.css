@@ -179,44 +179,120 @@ h2 { margin: 0 0 12px; font-size: 1.15rem; }
   scrollbar-color: var(--line) transparent;
 }
 .device {
+  position: relative;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
-  gap: 6px;
-  padding: 10px 10px 8px;
+  gap: 10px;
+  padding: 10px;
   background: var(--bg);
-  border: 2px solid var(--line);
+  border: 1.5px solid var(--line);
   border-radius: 12px;
   cursor: pointer;
   color: var(--fg);
-  transition: border-color 0.15s, background 0.15s;
-  /* 紧凑卡片：一行可展示 3~4 台设备；副行 IP + 两行完整 128bit 指纹零裁切 */
-  flex: 0 0 156px;
-  width: 156px;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+  /* 横向胶囊卡：188px 定宽使桌面 590px 容器每行恰好完整放下 3 张，超长名称单行省略 */
+  flex: 0 0 188px;
+  width: 188px;
   scroll-snap-align: start;
 }
-.device:hover { border-color: var(--accent); }
-.device.selected { border-color: var(--accent2); background: rgba(55, 212, 160, 0.1); }
+.device:hover { border-color: var(--accent); background: var(--btn-bg); }
+.device.selected {
+  border-color: var(--accent2);
+  background: rgba(55, 212, 160, 0.1);
+  box-shadow: 0 0 0 1px rgba(55, 212, 160, 0.22);
+}
+.device .d-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .device .d-name {
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   font-weight: 600;
-  max-width: 136px;
+  line-height: 1.25;
+  padding-right: 18px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.device .d-sub {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.device .d-ip {
+  color: var(--dim);
+  font-size: 0.72rem;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device .d-fp {
+  color: var(--dim);
+  opacity: 0.82;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device .d-fp.warn {
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--danger);
+  opacity: 1;
+}
+.device .d-check {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent2);
+  color: #fff;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 100%;
-  text-align: center;
+  opacity: 0;
+  transform: scale(0.7);
+  transition: opacity 0.14s, transform 0.14s;
+  pointer-events: none;
 }
-.device .d-sub.warn { color: var(--danger); font-size: 0.75rem; }
-.device .d-ip { color: var(--dim); font-size: 0.72rem; }
-.device .d-fp { color: var(--dim); line-height: 1.3; word-break: break-all; }
+.device.selected .d-check { opacity: 1; transform: scale(1); }
+
+/* 已选直发目标安全条（选中设备时展示完整 128bit 分组安全码，未选中自动隐藏） */
+.selected-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(55, 212, 160, 0.08);
+  border: 1px solid rgba(55, 212, 160, 0.4);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin: 0 0 12px;
+}
+.selected-target.warn {
+  background: rgba(255, 95, 107, 0.08);
+  border-color: rgba(255, 95, 107, 0.55);
+}
+.selected-target .st-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.selected-target .st-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; font-size: 0.86rem; }
+.selected-target .st-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(55, 212, 160, 0.18);
+  color: var(--accent2);
+  flex-shrink: 0;
+}
+.selected-target.warn .st-badge { background: rgba(255, 95, 107, 0.18); color: var(--danger); }
+.selected-target .st-fp-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
+.selected-target #st-fp { word-break: normal; overflow-wrap: anywhere; font-size: 11px; color: var(--fg); }
+.selected-target.warn #st-fp-label { color: var(--danger); font-weight: 600; }
+.selected-target .st-clear { flex-shrink: 0; font-size: 0.8rem; padding: 4px 8px; }
 
 /* 收到的邀请 */
 #incoming-wrap { margin-bottom: 18px; }
@@ -378,8 +454,7 @@ footer { text-align: center; color: var(--dim); font-size: 0.78rem; padding: 18p
   letter-spacing: 0;
   word-break: break-all;
 }
-.device .d-fp { color: var(--dim); flex-shrink: 0; }
-.device .d-fp.warn, .device.fp-changed { color: var(--danger); }
+.device .d-fp { word-break: normal; }
 .device.fp-changed { border-color: var(--danger); }
 .o-title .o-fp { margin-left: 6px; }
 .rf-fp { margin-left: 4px; }
@@ -514,6 +589,7 @@ footer { text-align: center; color: var(--dim); font-size: 0.78rem; padding: 18p
   .me-qr-label { display: none; }
   .qr-url-row { flex-direction: column; }
   .devices-title { flex-wrap: wrap; gap: 6px 10px; }
+  .device { flex: 0 0 176px; width: 176px; }
   #device-search { max-width: none; flex-basis: 100%; }
   .drop { padding: 26px 14px; }
   .drop p { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; align-items: center; }
