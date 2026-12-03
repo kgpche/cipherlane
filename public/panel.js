@@ -2,6 +2,14 @@
 'use strict'
 
 const $ = (s) => document.querySelector(s)
+// 主题与主页同步（读取 cipherlane-theme，未设置时跟随系统浅/深色）
+;(() => {
+  try {
+    const saved = localStorage.getItem('cipherlane-theme')
+    const light = saved === 'light' || (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches)
+    document.documentElement.dataset.theme = light ? 'light' : 'dark'
+  } catch {}
+})()
 const token = location.hash.slice(1) // 停机令牌：仅本页持有，浏览器规范保证不过网
 const show = (msg, cls) => {
   const el = $('#result')
@@ -10,10 +18,41 @@ const show = (msg, cls) => {
 }
 
 function fmtUptime(ms) {
-  const s = Math.floor(ms / 1000)
+  const s = Math.max(0, Math.floor(ms / 1000))
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60)
   return h ? `${h} 时 ${m} 分` : m ? `${m} 分 ${s % 60} 秒` : `${s} 秒`
 }
+
+function uiConfirm({ title, body, okText = '确定', danger = false }) {
+  return new Promise((resolve) => {
+    const mask = $('#modal-mask')
+    const ok = $('#modal-ok')
+    const cancel = $('#modal-cancel')
+    $('#modal-title').textContent = title
+    $('#modal-body').textContent = body
+    ok.textContent = okText
+    ok.className = 'btn' + (danger ? ' danger' : ' primary')
+    mask.hidden = false
+    cancel.focus()
+    let done = false
+    const close = (v) => {
+      if (done) return
+      done = true
+      mask.hidden = true
+      ok.onclick = cancel.onclick = null
+      mask.onclick = null
+      document.removeEventListener('keydown', onKey)
+      resolve(v)
+    }
+    const onKey = (e) => { if (e.key === 'Escape') close(false) }
+    ok.onclick = () => close(true)
+    cancel.onclick = () => close(false)
+    mask.onclick = (e) => { if (e.target === mask) close(false) }
+    document.addEventListener('keydown', onKey)
+  })
+}
+
+let lanHint = null // 服务器提示的首选局域网地址（随 2s 轮询自动更新，换网/开机后连网无需刷新页面）
 
 async function refresh() {
   try {
@@ -21,6 +60,7 @@ async function refresh() {
     $('#ver').textContent = 'v' + j.version
     $('#rooms').textContent = j.rooms
     $('#uptime').textContent = fmtUptime(Date.now() - j.startedAt)
+    lanHint = j.lan || null
     $('#dot').classList.add('on')
   } catch {
     $('#dot').classList.remove('on')
@@ -28,20 +68,23 @@ async function refresh() {
   }
 }
 
-let lanHint = null // 服务器提示的首选局域网地址：回环打开面板时,主页跳转用 LAN（对方可达）
-{
-  fetch('/api/version').then((r) => r.json()).then((j) => { lanHint = j.lan || null }).catch(() => {})
-}
 $('#open').onclick = () => {
   const loop = location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.hostname === '::1'
-  window.open(loop && lanHint ? `http://${lanHint}:${location.port || 7777}/` : '/', '_blank')
+  const portPart = location.port ? ':' + location.port : ''
+  window.open(loop && lanHint ? `${location.protocol}//${lanHint}${portPart}/` : '/', '_blank')
 }
 
 $('#about').onclick = () => { $('#about-box').hidden = !$('#about-box').hidden }
 
 $('#stop').onclick = async () => {
   if (!token) return show('⚠️ 本会话未携带停机令牌（请从应用列表或启动器打开面板）', 'warn')
-  if (!confirm('确定退出密道？服务将停止，传输中的任务会中断。')) return
+  const ok = await uiConfirm({
+    title: '退出密道？',
+    body: '服务将停止，正在进行的传输任务会中断。',
+    okText: '停止服务',
+    danger: true,
+  })
+  if (!ok) return
   try {
     const r = await fetch('/api/shutdown', {
       method: 'POST',

@@ -148,6 +148,10 @@ const HELPERS: &str = r###"
   globalThis.__xDh = (skHex, pkHex) => __hex(X25519.dh(__unhex(skHex), __unhex(pkHex)));
   globalThis.__xPub = (skHex) => __hex(X25519.publicFromSecret(__unhex(skHex)));
   globalThis.__session = (sharedHex, aHex, bHex, room) => __hex(X25519.sessionKey(__unhex(sharedHex), __unhex(aHex), __unhex(bHex), room));
+  globalThis.__hintKeyV3 = (ssHex, esHex, aHex, bHex, ephAHex, room) =>
+    __hex(X25519.hintKeyV3(__unhex(ssHex), __unhex(esHex), __unhex(aHex), __unhex(bHex), __unhex(ephAHex), room));
+  globalThis.__sessionV3 = (eeHex, ssHex, esHex, aHex, bHex, ephAHex, ephBHex, room) =>
+    __hex(X25519.sessionKeyV3(__unhex(eeHex), __unhex(ssHex), __unhex(esHex), __unhex(aHex), __unhex(bHex), __unhex(ephAHex), __unhex(ephBHex), room));
   return true;
 })();
 "###;
@@ -573,6 +577,67 @@ fn x25519_against_dalek() {
     let other = cdp.eval(&page, &expr).as_str().unwrap_or("").to_string();
     assert_ne!(page_key, other, "不同房间必须派生不同密钥");
     println!("  ✓ sessionKey：两侧一致、绑定双方公钥+房间号，与 Rust sha2(shared‖pubs‖label+room) 一致");
+
+    // 3f) 协议 v3 前向保密：hintKeyV3 / sessionKeyV3 与 Rust sha2 逐字节一致，且域隔离与顺序绑定生效
+    let mut eph_a_sk = [0u8; 32];
+    eph_a_sk.copy_from_slice(&common::random_bytes(32));
+    let mut eph_b_sk = [0u8; 32];
+    eph_b_sk.copy_from_slice(&common::random_bytes(32));
+    let eph_a = x_pub(&eph_a_sk);
+    let eph_b = x_pub(&eph_b_sk);
+    let shared_ee = x_dh(&eph_a_sk, &eph_b);
+    let shared_es = x_dh(&eph_a_sk, &pub_b);
+    assert_eq!(shared_ee, x_dh(&eph_b_sk, &eph_a), "EE 双向共享密钥应一致");
+    assert_eq!(shared_es, x_dh(&seed_b, &eph_a), "ES 双向共享密钥应一致");
+
+    let expr_hint = format!(
+        "__hintKeyV3({}, {}, {}, {}, {}, {})",
+        jstr(&hex(&shared)),
+        jstr(&hex(&shared_es)),
+        jstr(&hex(&pub_a)),
+        jstr(&hex(&pub_b)),
+        jstr(&hex(&eph_a)),
+        jstr(room),
+    );
+    let page_hint_v3 = cdp.eval(&page, &expr_hint).as_str().unwrap_or("").to_string();
+    let mut hh = Sha256::new();
+    hh.update(shared);
+    hh.update(shared_es);
+    hh.update(pub_a);
+    hh.update(pub_b);
+    hh.update(eph_a);
+    hh.update(b"cipherlane/hint/v3\x00");
+    hh.update(room.as_bytes());
+    let want_hint_v3 = hex(&hh.finalize());
+    assert_eq!(page_hint_v3, want_hint_v3, "hintKeyV3 与 Rust sha2 拼接不一致");
+
+    let expr_v3 = format!(
+        "__sessionV3({}, {}, {}, {}, {}, {}, {}, {})",
+        jstr(&hex(&shared_ee)),
+        jstr(&hex(&shared)),
+        jstr(&hex(&shared_es)),
+        jstr(&hex(&pub_a)),
+        jstr(&hex(&pub_b)),
+        jstr(&hex(&eph_a)),
+        jstr(&hex(&eph_b)),
+        jstr(room),
+    );
+    let page_v3 = cdp.eval(&page, &expr_v3).as_str().unwrap_or("").to_string();
+    let mut hs = Sha256::new();
+    hs.update(shared_ee);
+    hs.update(shared);
+    hs.update(shared_es);
+    hs.update(pub_a);
+    hs.update(pub_b);
+    hs.update(eph_a);
+    hs.update(eph_b);
+    hs.update(b"cipherlane/device/v3\x00");
+    hs.update(room.as_bytes());
+    let want_v3 = hex(&hs.finalize());
+    assert_eq!(page_v3, want_v3, "sessionKeyV3 与 Rust sha2 拼接不一致");
+    assert_ne!(page_hint_v3, page_v3, "hintKeyV3 与 sessionKeyV3 必须域隔离");
+    assert_ne!(page_key, page_v3, "v3 会话密钥与 v1 静态会话密钥必须不同");
+    println!("  ✓ 协议 v3 hintKeyV3 / sessionKeyV3 与 Rust sha2 逐字节一致（EE+ES+SS 前向保密 + 域隔离）");
 }
 
 // ============================================================
@@ -598,24 +663,27 @@ fn qrcode_structure() {
     println!("  ✓ 独立解码往返 {n} 组一致（含中文/emoji/各版本边界）");
 }
 
-/// 原 qrcode.test.mjs 的结构/往返断言整体搬进页面执行；返回各分项布尔 + 往返组数。
+/// 原 qrcode.test.mjs 的结构/往返断言整体搬进页面执行（V1-V10，多块 RS 交织 + V7-V10 版本信息）。
 const QR_JS: &str = r###"
 (() => {
   const res = {};
-  // 1) 容量边界
+  // 1) 容量边界（V1-V10，字节上限 17..271）
   try {
-    const caps = [17, 32, 53, 78, 106];
-    for (let v = 0; v < 5; v++) {
+    const caps = [17, 32, 53, 78, 106, 134, 154, 192, 230, 271];
+    for (let v = 0; v < caps.length; v++) {
       const q1 = QRCode.encode('a'.repeat(caps[v]));
-      if (q1.version !== v + 1) throw new Error('cap v=' + v);
-      if (v > 0 && v < 4) {
+      if (!q1 || q1.version !== v + 1) throw new Error('cap v=' + (v + 1));
+      if (v > 0 && v < caps.length - 1) {
         const q2 = QRCode.encode('a'.repeat(caps[v] + 1));
-        if (q2.version !== v + 2) throw new Error('overflow v=' + v);
+        if (!q2 || q2.version !== v + 2) throw new Error('overflow v=' + (v + 1));
       }
     }
-    if (QRCode.encode('a'.repeat(107)) !== null) throw new Error('107 not null');
+    if (QRCode.encode('a'.repeat(272)) !== null) throw new Error('272 not null');
     const lan = 'http://192.168.137.91:7788/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk';
     if (QRCode.encode(lan).version !== 5) throw new Error('lan version');
+    const longHttps = 'https://cipherlane-relay.internal.corp.example.com:7777/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk';
+    const ql = QRCode.encode(longHttps);
+    if (!ql || ql.version !== 6) throw new Error('longHttps version=' + (ql && ql.version));
     res.capacity = true;
   } catch (e) { res.capacity = 'ERR:' + e.message; }
 
@@ -628,7 +696,7 @@ const QR_JS: &str = r###"
     res.size = true;
   } catch (e) { res.size = 'ERR:' + e.message; }
 
-  // 3) GF(256)/生成多项式 与 RS 整除
+  // 3) GF(256)/生成多项式 与 全版本每块 RS 整除
   try {
     const t = QRCode._test;
     const g = t.genPoly(7);
@@ -636,26 +704,28 @@ const QR_JS: &str = r###"
     const want = [0, 87, 229, 146, 149, 238, 102, 21].join(',');
     if (g.map(LOG).join(',') !== want) throw new Error('genpoly');
     for (const ver of t.VERSIONS) {
-      const data = __prng(ver.v * 31 + 7)(ver.data);
-      const ecc = t.rsEncode(data, ver.ecc);
-      const all = new Uint8Array(data.length + ecc.length);
-      all.set(data); all.set(ecc, data.length);
-      const g2 = t.genPoly(ver.ecc);
-      const out = Uint8Array.from(all);
-      for (let i = 0; i < all.length - ver.ecc; i++) {
-        const coef = out[i];
-        if (!coef) continue;
-        for (let j = 0; j <= ver.ecc; j++) out[i + j] ^= t.gmul(g2[j], coef);
+      for (const [, blkLen] of ver.blocks) {
+        const data = __prng(ver.v * 31 + blkLen)(blkLen);
+        const ecc = t.rsEncode(data, ver.ecc);
+        const all = new Uint8Array(data.length + ecc.length);
+        all.set(data); all.set(ecc, data.length);
+        const g2 = t.genPoly(ver.ecc);
+        const out = Uint8Array.from(all);
+        for (let i = 0; i < all.length - ver.ecc; i++) {
+          const coef = out[i];
+          if (!coef) continue;
+          for (let j = 0; j <= ver.ecc; j++) out[i + j] ^= t.gmul(g2[j], coef);
+        }
+        let rem = 0;
+        for (let i = all.length - ver.ecc; i < all.length; i++) rem |= out[i];
+        if (rem !== 0) throw new Error('rs remainder v=' + ver.v);
       }
-      let rem = 0;
-      for (let i = all.length - ver.ecc; i < all.length; i++) rem |= out[i];
-      if (rem !== 0) throw new Error('rs remainder v=' + ver.v);
     }
     res.genpoly = true;
     res.rs = true;
   } catch (e) { res.genpoly = 'ERR:' + e.message; res.rs = res.genpoly; }
 
-  // 4) 定位图形 / 时序 / 深色模块
+  // 4) 定位图形 / 时序 / 深色模块 / V7+ 版本信息双副本 + BCH(18,6)
   try {
     const q = QRCode.encode('cipherlane');
     const s = q.size;
@@ -673,6 +743,23 @@ const QR_JS: &str = r###"
       if (at(i, 6) !== (i % 2 === 0 ? 1 : 0)) throw new Error('timing col ' + i);
     }
     if (at(s - 8, 8) !== 1) throw new Error('dark module');
+    // 校验 V7..V10 版本信息双副本与 BCH(18,6) 余数
+    for (const len of [154, 192, 230, 271]) {
+      const qv = QRCode.encode('v'.repeat(len));
+      const sv = qv.size;
+      const mv = (r, c) => qv.modules[r * sv + c];
+      let bl = 0, tr = 0;
+      for (let k = 0; k < 18; k++) {
+        const a = Math.floor(k / 3), b = sv - 11 + (k % 3);
+        bl |= mv(b, a) << k;
+        tr |= mv(a, b) << k;
+      }
+      if (bl !== tr) throw new Error('verinfo copies mismatch v=' + qv.version);
+      if ((bl >> 12) !== qv.version) throw new Error('verinfo version field v=' + qv.version);
+      let rem = bl;
+      for (let i = 17; i >= 12; i--) if ((rem >> i) & 1) rem ^= 0x1f25 << (i - 12);
+      if (rem !== 0) throw new Error('verinfo BCH v=' + qv.version);
+    }
     res.finder = true;
   } catch (e) { res.finder = 'ERR:' + e.message; }
 
@@ -698,20 +785,26 @@ const QR_JS: &str = r###"
     res.format = true;
   } catch (e) { res.format = 'ERR:' + e.message; }
 
-  // 6) svg / ascii 输出
+  // 6) svg / ascii 输出（含 V10 271B 上限与 272B 溢出）
   try {
     const link = 'http://192.168.137.91:7788/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk';
     const svg = QRCode.svg(link, 132);
     if (!(svg.startsWith('<svg') && svg.includes('viewBox="0 0 45 45"'))) throw new Error('svg viewBox');
     if (!(svg.includes('<circle') && svg.includes('stroke'))) throw new Error('svg style');
+    const svg10 = QRCode.svg('a'.repeat(271), 160);
+    if (!(svg10 && svg10.includes('viewBox="0 0 65 65"'))) throw new Error('svg v10');
     const ascii = QRCode.ascii('hi');
     if (!(ascii.includes('█') && ascii.split('\n').filter((l) => l.length).length === 25)) throw new Error('ascii');
-    if (QRCode.svg('a'.repeat(109)) !== null) throw new Error('svg too long');
+    if (QRCode.svg('a'.repeat(272)) !== null) throw new Error('svg too long');
     res.output = true;
   } catch (e) { res.output = 'ERR:' + e.message; }
 
-  // 7) 独立解码往返（按扫码器路径：格式信息 → 功能图 → 之字取位去掩码 → RS → 文本）
+  // 7) 独立解码往返（支持 V1-V10：多中心校正眼、V7+ 版本区、多块 RS 去交织、V10 16 位计数头）
   try {
+    const ALIGN_COORDS = {
+      1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30],
+      6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+    };
     function decodeQR(qr) {
       const s = qr.size;
       const m = (r, c) => qr.modules[r * s + c];
@@ -724,8 +817,18 @@ const QR_JS: &str = r###"
       for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++)
         for (const [r0, c0] of [[0, 0], [0, s - 7], [s - 7, 0]]) mark(r0 + r, c0 + c);
       for (let i = 8; i < s - 8; i++) { mark(6, i); mark(i, 6); }
-      const ALIGN = { 2: 18, 3: 22, 4: 26, 5: 30 }[qr.version] || 0;
-      if (ALIGN) for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) mark(ALIGN + r, ALIGN + c);
+      const coords = ALIGN_COORDS[qr.version] || [];
+      for (const ar of coords) for (const ac of coords) {
+        if ((ar < 8 && ac < 8) || (ar < 8 && ac >= s - 8) || (ar >= s - 8 && ac < 8)) continue;
+        for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) mark(ar + r, ac + c);
+      }
+      if (qr.version >= 7) {
+        for (let k = 0; k < 18; k++) {
+          const a = Math.floor(k / 3), b = s - 11 + (k % 3);
+          mark(b, a);
+          mark(a, b);
+        }
+      }
       cells1.forEach(([r, c]) => mark(r, c));
       const cells2 = [];
       for (let i = 0; i < 8; i++) cells2.push([8, s - 1 - i]);
@@ -759,16 +862,32 @@ const QR_JS: &str = r###"
       }
       const t = QRCode._test;
       const ver = t.VERSIONS.find((v) => v.v === qr.version);
-      const g = t.genPoly(ver.ecc);
-      const r = Uint8Array.from(cw);
-      for (let i = 0; i < cw.length - ver.ecc; i++) {
-        const coef = r[i];
-        if (!coef) continue;
-        for (let j = 0; j <= ver.ecc; j++) r[i + j] ^= t.gmul(g[j], coef);
+      // 多块去交织 + 每块独立 RS 伴随式校验
+      const blockLens = [];
+      for (const [cnt, len] of ver.blocks) for (let k = 0; k < cnt; k++) blockLens.push(len);
+      const dBlocks = blockLens.map(() => []);
+      const eBlocks = blockLens.map(() => []);
+      const maxD = Math.max(...blockLens);
+      let p = 0;
+      for (let i = 0; i < maxD; i++) {
+        for (let b = 0; b < blockLens.length; b++) if (i < blockLens[b]) dBlocks[b].push(cw[p++]);
       }
+      for (let i = 0; i < ver.ecc; i++) {
+        for (let b = 0; b < blockLens.length; b++) eBlocks[b].push(cw[p++]);
+      }
+      const g = t.genPoly(ver.ecc);
       let rem = 0;
-      for (let i = cw.length - ver.ecc; i < cw.length; i++) rem |= r[i];
-      const data = cw.slice(0, ver.data);
+      const data = [];
+      for (let b = 0; b < blockLens.length; b++) {
+        const blk = Uint8Array.from(dBlocks[b].concat(eBlocks[b]));
+        for (let i = 0; i < dBlocks[b].length; i++) {
+          const coef = blk[i];
+          if (!coef) continue;
+          for (let j = 0; j <= ver.ecc; j++) blk[i + j] ^= t.gmul(g[j], coef);
+        }
+        for (let i = dBlocks[b].length; i < blk.length; i++) rem |= blk[i];
+        for (const byte of dBlocks[b]) data.push(byte);
+      }
       let pos = 0;
       const take = (n) => {
         let v = 0;
@@ -780,7 +899,7 @@ const QR_JS: &str = r###"
         return v;
       };
       const mode = take(4);
-      const count = take(8);
+      const count = take(qr.version >= 10 ? 16 : 8);
       if (mode !== 4) throw new Error('mode != 4: ' + mode);
       const bytes = [];
       for (let i = 0; i < count; i++) bytes.push(take(8));
@@ -789,7 +908,10 @@ const QR_JS: &str = r###"
     const samples = [];
     for (let i = 0; i < 25; i++) samples.push('a'.repeat(1 + ((i * 7) % 19)));
     samples.push('x'.repeat(32), 'y'.repeat(53), 'z'.repeat(78), 'w'.repeat(106));
+    samples.push('p'.repeat(134), 'q'.repeat(154), 'r'.repeat(192), 's'.repeat(230), 't'.repeat(271));
     samples.push('http://192.168.137.91:7788/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk');
+    samples.push('https://[fe80::1234:5678:9abc:def0]:7777/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk');
+    samples.push('https://cipherlane.internal.corp.example.com:7777/#Ab3xYz9kLm.0u2VGVpDrE81B9GbT4tk0Me0D_Z8eCf3dTe9cihOnRk');
     samples.push('密道·cipherlane 中文与 emoji 🚀 的二维码往返');
     for (const text of samples) {
       const dec = decodeQR(QRCode.encode(text));

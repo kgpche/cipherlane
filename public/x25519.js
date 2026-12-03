@@ -11,7 +11,9 @@
 
   const P = (1n << 255n) - 19n
   const A24 = 121665n
-  const LABEL = 'cipherlane/device/v1\u0000' // 会话密钥派生的域分隔标签
+  const LABEL = 'cipherlane/device/v1\u0000' // v1 会话密钥派生的域分隔标签（向后兼容旧发送端）
+  const HINT_V3_LABEL = 'cipherlane/hint/v3\u0000' // v3 邀请预览独立子密钥域分隔标签
+  const DEV_V3_LABEL = 'cipherlane/device/v3\u0000' // v3 双向临时密钥前向保密房间密钥域分隔标签
 
   // ---------- 字节 ↔ BigInt（小端） ----------
   function bytesToLE(b) {
@@ -117,7 +119,7 @@
     return out
   }
 
-  // sessionKey(shared, senderPub, receiverPub, roomId) → 32 字节房间密钥
+  // sessionKey(shared, senderPub, receiverPub, roomId) → 32 字节房间密钥（v1 兼容）
   // 两侧参数顺序必须一致：均为（发送方公钥, 接收方公钥）
   function sessionKey(shared, senderPub, receiverPub, roomId) {
     const SHA = global.SHA256
@@ -130,7 +132,37 @@
     ]))
   }
 
-  const api = { genKey, dh, publicFromSecret, sessionKey, _test: { scalarMult, clamp, P } }
+  // v3 邀请预览独立子密钥（ES + SS，与数据分片密钥严格域隔离）
+  function hintKeyV3(sharedSS, sharedES, senderPub, receiverPub, senderEph, roomId) {
+    const SHA = global.SHA256
+    if (!SHA) throw new Error('缺少 sha256.js')
+    return SHA.hash(concatBuf([
+      sharedSS,
+      sharedES,
+      senderPub,
+      receiverPub,
+      senderEph,
+      new TextEncoder().encode(HINT_V3_LABEL + roomId),
+    ]))
+  }
+
+  // v3 房间数据密钥（EE + SS + ES 双向临时密钥前向保密：双方长期私钥事后泄露亦不可回溯解密）
+  function sessionKeyV3(sharedEE, sharedSS, sharedES, senderPub, receiverPub, senderEph, receiverEph, roomId) {
+    const SHA = global.SHA256
+    if (!SHA) throw new Error('缺少 sha256.js')
+    return SHA.hash(concatBuf([
+      sharedEE,
+      sharedSS,
+      sharedES,
+      senderPub,
+      receiverPub,
+      senderEph,
+      receiverEph,
+      new TextEncoder().encode(DEV_V3_LABEL + roomId),
+    ]))
+  }
+
+  const api = { genKey, dh, publicFromSecret, sessionKey, hintKeyV3, sessionKeyV3, _test: { scalarMult, clamp, P } }
   if (typeof module !== 'undefined' && module.exports) module.exports = api
   else global.X25519 = api
 })(typeof self !== 'undefined' ? self : globalThis)

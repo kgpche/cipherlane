@@ -2048,3 +2048,404 @@ fn t21_stale_resume_records_pruned() {
     assert!(live_gone, "房间删除后其断点记录应在下次启动时被清理");
     ok("断点记录清理:失效记录（含分片段与旧布局）启动时删除，房间仍在的记录保留");
 }
+
+// =====================================================================================
+// 场景 22：P0/P1 综合回归
+//   a) makeSpeed 在高速分片（间隔 <250ms）下必须输出正速率（修复 last 无条件重置导致永远为 0）
+//   b) 批量接收含单个 ≥64 MiB 大文件（66 MiB + 1 KiB）越过 64 片背压窗口不死锁
+//   c) index.html 重置按钮 title 完整、panel.html 无损坏方块 Logo/过期 Node 文案
+//   d) sanitizeFileName 剥离 RTLO 与 Windows 保留名，同时保留括号与多语种字符
+//   e) 设备搜索框内粘贴不被全局 paste 劫持；renderIncoming 增量更新不丢现有节点
+// =====================================================================================
+#[test]
+fn t22_p0_p1_regressions() {
+    let _g = common::serial();
+    let Some((srv, _chrome, mut cdp)) = boot() else { return };
+    let s = srv.url();
+
+    // (a, c, d, e) 前端逻辑、DOM 与面板校验
+    let p = cdp.new_page();
+    nav(&mut cdp, &p, &format!("{s}/"));
+    let checks = cdp.eval(
+        &p,
+        r##"(async () => {
+  // 1) makeSpeed 高速调用（每 20ms 推进 1MiB，累计 >300ms）必须返回 >0
+  const sp = makeSpeed()
+  let lastSp = 0
+  for (let i = 1; i <= 16; i++) {
+    lastSp = sp(i * 1024 * 1024)
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  // 2) index.html #me-reset title 完整（引号未截断）
+  const resetTitle = document.querySelector('#me-reset').getAttribute('title') || ''
+  // 3) sanitizeFileName 安全与多语种兼容
+  const fnRtlo = sanitizeFileName('invoice_\u202efdp.exe')
+  const fnWin = sanitizeFileName('CON.txt')
+  const fnParen = sanitizeFileName('photo (1).jpg')
+  const fnJp = sanitizeFileName('日本語.txt')
+  // 4) panel.html 无过期 Node 文案与实心遮盖方块
+  const panelHtml = await (await fetch('/panel')).text()
+  // 5) renderIncoming 差量保留已有 DOM 节点
+  incomingOffers.clear()
+  const o1 = { id: 'diffOff1', room: 'Ab3xYz9kL1', pub: toB64(X25519.genKey().pk), hint: '', from: { ip: '10.88.2.1', name: '甲' } }
+  const o2 = { id: 'diffOff2', room: 'Ab3xYz9kL2', pub: toB64(X25519.genKey().pk), hint: '', from: { ip: '10.88.2.2', name: '乙' } }
+  incomingOffers.set(o1.id, o1)
+  renderIncoming()
+  const node1Before = document.querySelector('#incoming .offer')
+  incomingOffers.set(o2.id, o2)
+  renderIncoming()
+  const node1After = document.querySelector('#incoming .offer[data-offer-id="diffOff1"]')
+  incomingOffers.clear()
+  renderIncoming()
+  return {
+    speedPositive: lastSp > 1024 * 1024,
+    resetTitleOk: resetTitle.includes('公钥已变化') && resetTitle.includes('警示'),
+    fnRtloNoBidi: !fnRtlo.includes('\u202e'),
+    fnWin,
+    fnParen,
+    fnJp,
+    panelNoNode: !panelHtml.includes('Node'),
+    panelHasSlit: panelHtml.includes('cl-slit-p') && !panelHtml.includes('rx="3" fill="#37D4A0" mask="url(#s)"'),
+    incomingKept: !!node1Before && node1Before === node1After,
+  }
+})()"##,
+    );
+    assert_eq!(checks["speedPositive"].as_bool(), Some(true), "makeSpeed 高速分片应返回正速率: {checks}");
+    assert_eq!(checks["resetTitleOk"].as_bool(), Some(true), "#me-reset title 不应被引号截断: {checks}");
+    assert_eq!(checks["fnRtloNoBidi"].as_bool(), Some(true), "文件名应剥离 RTLO 字符: {checks}");
+    assert_eq!(checks["fnWin"].as_str(), Some("_CON.txt"), "Windows 保留名应加前缀: {checks}");
+    assert_eq!(checks["fnParen"].as_str(), Some("photo (1).jpg"), "括号不应被破坏: {checks}");
+    assert_eq!(checks["fnJp"].as_str(), Some("日本語.txt"), "国际字符不应被破坏: {checks}");
+    assert_eq!(checks["panelNoNode"].as_bool(), Some(true), "panel.html 不应残留 Node 文案: {checks}");
+    assert_eq!(checks["panelHasSlit"].as_bool(), Some(true), "panel.html Logo SVG 应已修复: {checks}");
+    assert_eq!(checks["incomingKept"].as_bool(), Some(true), "renderIncoming 应差量保留已有节点: {checks}");
+
+    // (b) 批量接收含单个 66 MiB 文件（> 64 片背压窗口）+ 1 个小文件：验证分片循环内进度上报不死锁
+    let dir = common::unique_dir("e2e-batch-single66");
+    let big = dir.join("big66.bin");
+    let small = dir.join("note.txt");
+    let big_bytes = vec![0x5Au8; 66 * 1024 * 1024 + 123];
+    fs::write(&big, &big_bytes).expect("写 66MiB 文件");
+    fs::write(&small, b"hello-after-big66").expect("写小文件");
+
+    let a = cdp.new_page();
+    nav(&mut cdp, &a, &format!("{s}/"));
+    cdp.set_files(&a, "#file", &[big, small]);
+    cdp.eval(&a, "document.querySelector('#file').onchange()");
+    cdp.wait_for(&a, "document.querySelector('#link').textContent.startsWith('http')", 60000, "大单文件批量链接");
+    let link = text(&mut cdp, &a, "#link");
+    let frag = link[link.find('#').expect("fragment")..].to_string();
+
+    let dir_stub = r#"
+(() => {
+  const stub = async () => {
+    const root = await navigator.storage.getDirectory()
+    return await root.getDirectoryHandle('t22-batch66', { create: true })
+  }
+  try { Object.defineProperty(window, 'showDirectoryPicker', { configurable: true, value: stub }) }
+  catch { try { window.showDirectoryPicker = stub } catch {} }
+})()
+"#;
+    let b = cdp.new_page();
+    cdp.send(Some(&b.sid), "Page.addScriptToEvaluateOnNewDocument", json!({ "source": dir_stub }));
+    nav(&mut cdp, &b, &format!("{s}/"));
+    cdp.eval_gesture(&b, &format!("(location.hash = {}, 'ok')", jstr(&frag)));
+    cdp.wait_for(&b, "!document.querySelector('#recv-file-layout').hidden", 20000, "接收布局");
+    cdp.wait_for(
+        &b,
+        "document.querySelector('#recv-file-status').textContent.includes('已接收 2 个文件')",
+        120000,
+        "含 66MiB 单文件的批量接收完成（无 64 片背压死锁）",
+    );
+    let b_status = text(&mut cdp, &b, "#recv-file-status");
+    assert!(b_status.contains("已写入所选目录"), "应走目录流式落盘路径，实际: {b_status}");
+    cdp.wait_for(
+        &a,
+        "document.querySelector('#send-status').textContent.includes('凭证校验通过')",
+        30000,
+        "发送端收到凭证校验通过 ack",
+    );
+    let _ = fs::remove_dir_all(&dir);
+    ok("P0/P1 综合回归：makeSpeed/66MiB 单文件批量无死锁/文件名净化/面板修复/增量邀请渲染全绿");
+}
+
+// =====================================================================================
+// 场景 23：P2 演进综合回归
+//   a) 协议 v3 双向临时密钥前向保密（EE+ES+SS）+ hint AAD：双源页面真机直发文本端到端
+//   b) 纯 JS Store-ZIP 打包（buildZipBlob）：PKZIP 头/UTF-8 标志/CRC32/嵌套路径/重名去重
+//   c) 深浅主题切换持久化（#theme-toggle ↔ localStorage）与纯内存会话历史（写入 + 清空）
+// =====================================================================================
+#[test]
+fn t23_p2_fs_zip_theme_history() {
+    let _g = common::serial();
+    let Some((srv, _chrome, mut cdp)) = boot() else { return };
+    let port = srv.port;
+    let origin_a = format!("http://127.0.0.1:{port}");
+    let origin_b = format!("http://localhost:{port}");
+
+    // (a) 协议 v3 双向 FS 设备直发：两个独立 origin 各自持有独立 X25519 身份，同走真服务器
+    let a = cdp.new_page();
+    let b = cdp.new_page();
+    nav(&mut cdp, &a, &format!("{origin_a}/"));
+    // 停掉 A 的周期心跳，避免覆写 127.0.0.1 在服务端登记的 B 设备 secret
+    cdp.eval(&a, "heartbeat = async () => {}");
+    nav(&mut cdp, &b, &format!("{origin_b}/"));
+    cdp.wait_for(&b, "!!my.secret && !!my.ip", 15000, "接收端 B 上线");
+    let b_pub = eval_text(&mut cdp, &b, "toB64(identity.pk)");
+
+    // 确认页面 A 发起设备直发走的是协议 v3（携带 eph），页面 B 接受返回 offerEph 并解出完整文本
+    let secret_msg = "密道 v3 前向保密实测 🔐 EE+ES+SS";
+    cdp.eval(
+        &a,
+        &js(
+            r#"(() => { startSend('text', __MSG__, { ip: '127.0.0.1', name: '终端B', pub: __PUB__ }); return true })()"#,
+            &[("__MSG__", &jstr(secret_msg)), ("__PUB__", &jstr(&b_pub))],
+        ),
+    );
+    cdp.wait_for(
+        &b,
+        "document.querySelector('#incoming .offer .o-accept') && !document.querySelector('#incoming .offer .o-accept').disabled",
+        25000,
+        "B 收到 v3 邀请并解密 hint 预览",
+    );
+    // 验证 B 收到的邀请确实带有 eph（协议 v3），且预览正确显示文本
+    let offer_v3_ok = eval_bool(
+        &mut cdp,
+        &b,
+        "(() => { const o = [...incomingOffers.values()][0]; return !!(o && o.eph && o._v3); })()",
+    );
+    assert!(offer_v3_ok, "设备直发邀请应携带发送方临时公钥 eph 并进入 v3 状态");
+
+    cdp.eval(&b, "document.querySelector('#incoming .offer .o-accept').click()");
+    cdp.wait_for(&b, "!document.querySelector('#recv-text').hidden", 25000, "B 接收解密文本");
+    assert_eq!(text(&mut cdp, &b, "#recv-text"), secret_msg, "v3 双向 FS 接收文本必须逐字一致");
+    cdp.wait_for(
+        &a,
+        "document.querySelector('#send-status').textContent.includes('凭证校验通过')",
+        25000,
+        "A 收到凭证校验通过 ack",
+    );
+
+    // (c) 会话历史：A 和 B 的纯内存会话记录都应记录本次传输，点击清空后隐藏
+    cdp.eval(&a, "document.querySelector('#cancel-send').click()");
+    cdp.wait_for(&a, "!document.querySelector('#view-landing').hidden", 10000, "A 返回首页");
+    let hist_check = cdp.eval(
+        &a,
+        r#"(() => {
+  const beforeHidden = document.querySelector('#history-wrap').hidden
+  const beforeCount = document.querySelectorAll('#history-list .history-item').length
+  const hasCopy = !!document.querySelector('#history-list .history-copy')
+  document.querySelector('#history-clear').click()
+  return {
+    beforeHidden,
+    beforeCount,
+    hasCopy,
+    afterHidden: document.querySelector('#history-wrap').hidden,
+    afterCount: document.querySelectorAll('#history-list .history-item').length,
+  }
+})()"#,
+    );
+    assert_eq!(hist_check["beforeHidden"].as_bool(), Some(false), "发送完成后历史区应显示: {hist_check}");
+    assert!(hist_check["beforeCount"].as_u64().unwrap_or(0) >= 1, "历史应至少有 1 条: {hist_check}");
+    assert_eq!(hist_check["hasCopy"].as_bool(), Some(true), "文本历史条目应提供复制按钮: {hist_check}");
+    assert_eq!(hist_check["afterHidden"].as_bool(), Some(true), "点击清空后历史区应隐藏: {hist_check}");
+    assert_eq!(hist_check["afterCount"].as_u64(), Some(0), "清空后历史列表应为空: {hist_check}");
+
+    // (b + c) buildZipBlob 标准 PKZIP 结构 + 主题切换持久化
+    let zip_and_theme = cdp.eval(
+        &a,
+        r##"(async () => {
+  const e1 = enc.encode('hello-zip-1')
+  const e2 = enc.encode('中文内容-2')
+  const e3 = enc.encode('dup-content-3')
+  const blob = buildZipBlob([
+    { path: 'docs/readme.txt', parts: [e1], size: e1.length },
+    { path: 'docs/笔记.txt', parts: [e2], size: e2.length },
+    { path: 'docs/readme.txt', parts: [e3], size: e3.length },
+  ])
+  const buf = new Uint8Array(await blob.arrayBuffer())
+  const dv = new DataView(buf.buffer)
+  // 解析全部 Local File Header（检验 magic / UTF-8 flag / method=0 / 内容一致 / 重名去重）
+  let off = 0
+  const names = []
+  const bodies = []
+  while (off + 4 <= buf.length && dv.getUint32(off, true) === 0x04034b50) {
+    const flags = dv.getUint16(off + 6, true)
+    const method = dv.getUint16(off + 8, true)
+    const sz = dv.getUint32(off + 18, true)
+    const nlen = dv.getUint16(off + 26, true)
+    const xlen = dv.getUint16(off + 28, true)
+    if (flags !== 0x0800 || method !== 0) throw new Error('bad zip flags/method')
+    const name = dec.decode(buf.subarray(off + 30, off + 30 + nlen))
+    const body = dec.decode(buf.subarray(off + 30 + nlen + xlen, off + 30 + nlen + xlen + sz))
+    names.push(name)
+    bodies.push(body)
+    off += 30 + nlen + xlen + sz
+  }
+  const hasCD = dv.getUint32(off, true) === 0x02014b50
+  const eocdOff = buf.length - 22
+  const hasEOCD = dv.getUint32(eocdOff, true) === 0x06054b50
+  const entryCount = dv.getUint16(eocdOff + 10, true)
+
+  // 主题切换
+  const t0 = document.documentElement.dataset.theme
+  document.querySelector('#theme-toggle').click()
+  const t1 = document.documentElement.dataset.theme
+  const saved1 = store.get('cipherlane-theme')
+  document.querySelector('#theme-toggle').click()
+  const t2 = document.documentElement.dataset.theme
+  return { names, bodies, hasCD, hasEOCD, entryCount, t0, t1, t2, saved1 }
+})()"##,
+    );
+    assert_eq!(
+        zip_and_theme["names"],
+        json!(["docs/readme.txt", "docs/笔记.txt", "docs/readme (2).txt"]),
+        "ZIP 路径应保留子目录并对重名去重: {zip_and_theme}"
+    );
+    assert_eq!(
+        zip_and_theme["bodies"],
+        json!(["hello-zip-1", "中文内容-2", "dup-content-3"]),
+        "ZIP 解包字节应逐字一致: {zip_and_theme}"
+    );
+    assert_eq!(zip_and_theme["hasCD"].as_bool(), Some(true), "应含 Central Directory: {zip_and_theme}");
+    assert_eq!(zip_and_theme["hasEOCD"].as_bool(), Some(true), "应含 EOCD: {zip_and_theme}");
+    assert_eq!(zip_and_theme["entryCount"].as_u64(), Some(3), "EOCD 条目数应为 3: {zip_and_theme}");
+    assert_ne!(zip_and_theme["t0"], zip_and_theme["t1"], "点击主题按钮应切换主题: {zip_and_theme}");
+    assert_eq!(zip_and_theme["t1"], zip_and_theme["saved1"], "主题偏好应持久化: {zip_and_theme}");
+    assert_eq!(zip_and_theme["t0"], zip_and_theme["t2"], "再次点击应切回原主题: {zip_and_theme}");
+
+    ok("P2 演进回归：协议 v3 双向 FS 端到端 / Store-ZIP 打包结构 / 主题切换 / 内存会话历史全绿");
+}
+
+// =====================================================================================
+// 场景 24：首页「扫码访问」二维码弹窗 + 扫码自动选中（/?to=<ip>）
+//   a) 127.0.0.1 且无 LAN_HINT 时不生成坏二维码，给出明确局域网提示
+//   b) 127.0.0.1 且有 LAN_HINT 时自动升级为局域网地址并渲染 SVG 二维码；非回环本机附带 ?to=<my.ip>
+//   c) 弹窗开启期间新设备加入时实时给出上线提示；按 Escape 正常关闭
+//   d) 访问 /?to=<ip> 立即清理地址栏查询串，待目标上线后自动选中一次，手动取消不再反复选中
+// =====================================================================================
+#[test]
+fn t24_me_qr_modal_and_auto_select() {
+    let _g = common::serial();
+    let Some((srv, _chrome, mut cdp)) = boot() else { return };
+    let s = srv.url();
+    let port = srv.port;
+
+    let a = cdp.new_page();
+    nav(&mut cdp, &a, &format!("{s}/"));
+    cdp.wait_for(&a, "!!my.ip", 15000, "等待本机上线");
+
+    let modal_checks = cdp.eval(
+        &a,
+        &js(
+            r##"(async () => {
+  const mask = document.querySelector('#qr-modal-mask')
+  const code = document.querySelector('#qr-modal-code')
+  const err = document.querySelector('#qr-modal-err')
+  const urlEl = document.querySelector('#qr-modal-url')
+  const liveEl = document.querySelector('#qr-modal-live')
+  const btn = document.querySelector('#me-qr')
+  const closeBtn = document.querySelector('#qr-modal-close')
+
+  // 停掉后台轮询干扰以便确定性验证弹窗逻辑
+  const origRefreshLan = refreshLanHint
+  const origRefreshDev = refreshDevices
+  refreshLanHint = async () => {}
+  refreshDevices = async () => {}
+
+  // (a) 回环且无 LAN_HINT：不画 127.0.0.1 二维码，展示告警
+  LAN_HINT = null
+  btn.click()
+  await new Promise((r) => setTimeout(r, 40))
+  const noLanState = {
+    open: !mask.hidden,
+    codeHidden: code.hidden,
+    errVisible: !err.hidden && err.textContent.includes('局域网地址'),
+  }
+  closeBtn.click()
+
+  // (b1) 回环 + 有 LAN_HINT：升级为 http://192.168.137.91:<port>/（不含 127.0.0.1）
+  LAN_HINT = '192.168.137.91'
+  btn.click()
+  await new Promise((r) => setTimeout(r, 40))
+  const lanUpgraded = {
+    open: !mask.hidden,
+    hasSvg: !code.hidden && !!code.querySelector('svg.qr'),
+    url: urlEl.textContent,
+  }
+  closeBtn.click()
+
+  // (b2 + c) 非回环局域网 IP：附带 ?to=<my.ip>，且新设备加入时实时提示上线 + Esc 关闭
+  const origIp = my.ip
+  my.ip = '192.168.137.95'
+  btn.click()
+  await new Promise((r) => setTimeout(r, 40))
+  const withToUrl = urlEl.textContent
+  const beforeLive = liveEl.textContent
+  const kp = X25519.genKey()
+  deviceCache.push({ ip: '192.168.137.108', id: 'phone1', name: '测试手机', pub: toB64(kp.pk) })
+  renderDevices()
+  const afterLiveText = liveEl.textContent
+  const afterLiveOk = liveEl.classList.contains('ok')
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  const closedByEsc = mask.hidden
+
+  my.ip = origIp
+  deviceCache = deviceCache.filter((d) => d.ip !== '192.168.137.108')
+  refreshLanHint = origRefreshLan
+  refreshDevices = origRefreshDev
+  return { noLanState, lanUpgraded, withToUrl, beforeLive, afterLiveText, afterLiveOk, closedByEsc }
+})()"##,
+            &[],
+        ),
+    );
+    assert_eq!(modal_checks["noLanState"]["open"].as_bool(), Some(true), "无 LAN 弹窗应打开: {modal_checks}");
+    assert_eq!(modal_checks["noLanState"]["codeHidden"].as_bool(), Some(true), "无 LAN 不应画 127.0.0.1 二维码: {modal_checks}");
+    assert_eq!(modal_checks["noLanState"]["errVisible"].as_bool(), Some(true), "无 LAN 应提示局域网地址: {modal_checks}");
+    assert_eq!(modal_checks["lanUpgraded"]["hasSvg"].as_bool(), Some(true), "有 LAN_HINT 应渲染 QR SVG: {modal_checks}");
+    assert_eq!(
+        modal_checks["lanUpgraded"]["url"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/").as_str()),
+        "回环打开应升级为局域网根地址: {modal_checks}"
+    );
+    assert_eq!(
+        modal_checks["withToUrl"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/?to=192.168.137.95").as_str()),
+        "局域网本机应生成带 ?to=<my.ip> 的扫码地址: {modal_checks}"
+    );
+    assert_eq!(modal_checks["afterLiveOk"].as_bool(), Some(true), "新设备上线后实时提示应高亮: {modal_checks}");
+    assert!(
+        modal_checks["afterLiveText"].as_str().unwrap_or("").contains("测试手机"),
+        "实时提示应包含新上线设备名: {modal_checks}"
+    );
+    assert_eq!(modal_checks["closedByEsc"].as_bool(), Some(true), "Escape 应关闭扫码弹窗: {modal_checks}");
+
+    // (d) 扫码端打开 /?to=10.88.9.9：立即清理地址栏查询串，目标上线后自动选中一次，手点取消后不再复选
+    let b = cdp.new_page();
+    nav(&mut cdp, &b, &format!("{s}/?to=10.88.9.9"));
+    let auto_sel = cdp.eval(
+        &b,
+        r##"(() => {
+  refreshDevices = async () => {}
+  const searchAfterLoad = location.search
+  const kp = X25519.genKey()
+  deviceCache.push({ ip: '10.88.9.9', id: 'pc9', name: '目标电脑', pub: toB64(kp.pk) })
+  renderDevices()
+  const firstSelected = selectedIp
+  const cardSelected = !!document.querySelector('.device.selected')
+  // 手动点击取消选中，再重渲染：不应重新强制选中
+  document.querySelector('.device.selected').click()
+  const afterDeselect = selectedIp
+  renderDevices()
+  const afterRerender = selectedIp
+  return { searchAfterLoad, firstSelected, cardSelected, afterDeselect, afterRerender }
+})()"##,
+    );
+    assert_eq!(auto_sel["searchAfterLoad"].as_str(), Some(""), "加载后应立即清理地址栏 ?to= 参数: {auto_sel}");
+    assert_eq!(auto_sel["firstSelected"].as_str(), Some("10.88.9.9"), "目标上线后应自动选中: {auto_sel}");
+    assert_eq!(auto_sel["cardSelected"].as_bool(), Some(true), "设备卡片应处于 selected 状态: {auto_sel}");
+    assert!(auto_sel["afterDeselect"].is_null(), "手动点击应取消选中: {auto_sel}");
+    assert!(auto_sel["afterRerender"].is_null(), "取消后再次刷新不得反复强制选中: {auto_sel}");
+
+    ok("首页扫码访问弹窗（回环纠偏/?to= 自动选中/地址栏清理/新设备上线实时反馈/Esc 关闭）全绿");
+}

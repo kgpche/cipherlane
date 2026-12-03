@@ -1117,6 +1117,8 @@ dependencies = [
  "chunked_transfer",
  "httpdate",
  "log",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]

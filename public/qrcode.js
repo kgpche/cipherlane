@@ -1,21 +1,27 @@
 /* cipherlane · qrcode.js —— 纯 JS 二维码编码器（零依赖）
  *
- * 范围：字节模式 + ECC L + 版本 1-5（字节容量 17/32/53/78/106 —— 数据码字数
- * 减去 12 位模式+计数头，全部单块免交织）。
- * 覆盖典型接收链接（http://192.168.x.x:7777/#ROOM.KEY ≈ 60-85 字节）；
+ * 范围：字节模式 + ECC L + 版本 1-10（字节容量 17..271B，完整覆盖局域网 IP、
+ *       自定义域名与 IPv6 接收链接；含 V6-V10 多块 RS 交织、多校正眼与 V7-V10 版本信息）。
  * 超长输入 encode() 返回 null，调用方隐藏二维码即可。
  * 浏览器挂载全局 QRCode（前端语言是 JS；v1.0 起产品不再有 Node 侧调用）。
  */
 (function (global) {
   'use strict'
 
-  // 版本 1-5 / ECC L：数据码字、纠错码字（单块）、校正图形中心（V1 无）
+  // ISO/IEC 18004 表 9（ECC L，版本 1-10）：
+  // data=总数据码字数，ecc=每块纠错码字数，blocks=[[块数, 每块数据码字], ...]，
+  // aligns=校正图形中心坐标序列（V1 无），cap=字节模式最大载荷字节数（V1-9 计数头 8 位，V10 为 16 位）
   const VERSIONS = [
-    { v: 1, data: 19, ecc: 7, align: 0 },
-    { v: 2, data: 34, ecc: 10, align: 18 },
-    { v: 3, data: 55, ecc: 15, align: 22 },
-    { v: 4, data: 80, ecc: 20, align: 26 },
-    { v: 5, data: 108, ecc: 26, align: 30 },
+    { v: 1,  data: 19,  ecc: 7,  blocks: [[1, 19]],          aligns: [],           align: 0,  cap: 17 },
+    { v: 2,  data: 34,  ecc: 10, blocks: [[1, 34]],          aligns: [6, 18],      align: 18, cap: 32 },
+    { v: 3,  data: 55,  ecc: 15, blocks: [[1, 55]],          aligns: [6, 22],      align: 22, cap: 53 },
+    { v: 4,  data: 80,  ecc: 20, blocks: [[1, 80]],          aligns: [6, 26],      align: 26, cap: 78 },
+    { v: 5,  data: 108, ecc: 26, blocks: [[1, 108]],         aligns: [6, 30],      align: 30, cap: 106 },
+    { v: 6,  data: 136, ecc: 18, blocks: [[2, 68]],          aligns: [6, 34],      align: 34, cap: 134 },
+    { v: 7,  data: 156, ecc: 20, blocks: [[2, 78]],          aligns: [6, 22, 38],  align: 38, cap: 154 },
+    { v: 8,  data: 194, ecc: 24, blocks: [[2, 97]],          aligns: [6, 24, 42],  align: 42, cap: 192 },
+    { v: 9,  data: 232, ecc: 30, blocks: [[2, 116]],         aligns: [6, 26, 46],  align: 46, cap: 230 },
+    { v: 10, data: 274, ecc: 18, blocks: [[2, 68], [2, 69]], aligns: [6, 28, 50],  align: 50, cap: 271 },
   ]
 
   // ---------- GF(256)，本原多项式 0x11D ----------
@@ -61,12 +67,12 @@
     return res.subarray(data.length)
   }
 
-  // ---------- 比特流 ----------
+  // ---------- 比特流（含 V6+ 多块 RS 交织） ----------
   function codewords(bytes, ver) {
     const bits = []
     const push = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1) }
     push(4, 4) // 字节模式
-    push(bytes.length, 8)
+    push(bytes.length, ver.v >= 10 ? 16 : 8)
     for (const b of bytes) push(b, 8)
     const cap = ver.data * 8
     // 终止符（至多 4 位 0）+ 补齐到字节边界
@@ -81,11 +87,42 @@
     // 填充字节 0xEC 0x11 交替
     for (let pad = 0xec; out.length < ver.data; pad ^= 0xfd) out.push(pad)
     const data = Uint8Array.from(out)
-    const ecc = rsEncode(data, ver.ecc)
-    const all = new Uint8Array(ver.data + ver.ecc)
-    all.set(data)
-    all.set(ecc, ver.data)
+    // 分块计算 RS 并按 ISO/IEC 18004 列优先交织（单块时等价直接拼接）
+    const dBlocks = []
+    const eBlocks = []
+    let off = 0
+    for (const [count, len] of ver.blocks) {
+      for (let k = 0; k < count; k++) {
+        const blk = data.subarray(off, off + len)
+        off += len
+        dBlocks.push(blk)
+        eBlocks.push(rsEncode(blk, ver.ecc))
+      }
+    }
+    const maxD = Math.max(...dBlocks.map((b) => b.length))
+    const total = ver.data + dBlocks.length * ver.ecc
+    const all = new Uint8Array(total)
+    let p = 0
+    for (let i = 0; i < maxD; i++) {
+      for (const blk of dBlocks) if (i < blk.length) all[p++] = blk[i]
+    }
+    for (let i = 0; i < ver.ecc; i++) {
+      for (const ecc of eBlocks) all[p++] = ecc[i]
+    }
     return all
+  }
+
+  // 计算指定版本的所有有效校正图形中心（跳过与三个定位图形重叠的位置）
+  function alignCenters(ver, size) {
+    const coords = ver.aligns || []
+    const centers = []
+    for (const r of coords) {
+      for (const c of coords) {
+        if ((r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8)) continue
+        centers.push([r, c])
+      }
+    }
+    return centers
   }
 
   // ---------- 矩阵 ----------
@@ -121,12 +158,11 @@
     finder(0, size - 7)
     finder(size - 7, 0)
 
-    // 校正图形（V2+ 单个中心）
-    if (ver.align) {
-      const a = ver.align
+    // 校正图形（V2+，V7+ 为多中心网格）
+    for (const [ar, ac] of alignCenters(ver, size)) {
       for (let r = -2; r <= 2; r++)
         for (let c = -2; c <= 2; c++)
-          set(a + r, a + c, Math.max(Math.abs(r), Math.abs(c)) !== 1 ? 1 : 0)
+          set(ar + r, ac + c, Math.max(Math.abs(r), Math.abs(c)) !== 1 ? 1 : 0)
     }
 
     // 时序图形（行列 6，从 8 到 size-9 交替）
@@ -141,6 +177,19 @@
       if (i !== 6) { func[8 * size + i] = 1; func[i * size + 8] = 1 } // 跳过时序列
     }
     for (let i = 0; i < 8; i++) { func[8 * size + (size - 1 - i)] = 1; func[(size - 1 - i) * size + 8] = 1 }
+
+    // V7+ 版本信息区（18 位 BCH(18,6)，生成多项式 0x1F25；左下 3×6 与右上 6×3 双副本）
+    if (ver.v >= 7) {
+      let rem = ver.v << 12
+      for (let i = 17; i >= 12; i--) if ((rem >> i) & 1) rem ^= 0x1f25 << (i - 12)
+      const vbits = (ver.v << 12) | rem
+      for (let k = 0; k < 18; k++) {
+        const bit = (vbits >> k) & 1
+        const a = Math.floor(k / 3), b = size - 11 + (k % 3)
+        set(b, a, bit) // 左下副本
+        set(a, b, bit) // 右上副本
+      }
+    }
 
     // 格式信息（ECC L=01）15 位：BCH(15,5) 后异或 0x5412（位序 LSB 先，坐标对照 nayuki）
     const placeFormat = (maskId) => {
@@ -247,10 +296,9 @@
   }
 
   // encode(text) → { size, modules, version, mask } | null（超长）
-  // 字节模式头占 12 位（模式 4 + 计数 8），故容量 = 数据码字数 - 2
   function encode(text) {
     const bytes = new TextEncoder().encode(text)
-    const ver = VERSIONS.find((v) => bytes.length + 2 <= v.data)
+    const ver = VERSIONS.find((v) => bytes.length <= v.cap)
     if (!ver) return null
     return build(ver, codewords(bytes, ver))
   }
@@ -263,10 +311,11 @@
     const s = qr.size
     const q = 4 // 静区
     const n = s + q * 2
+    const ver = VERSIONS[qr.version - 1]
     const at = (r, c) => qr.modules[r * s + c] === 1
     const inFinder = (r, c) => (r < 8 && c < 8) || (r < 8 && c >= s - 8) || (r >= s - 8 && c < 8)
-    const ALIGN = { 2: 18, 3: 22, 4: 26, 5: 30 }[qr.version] || 0
-    const inAlign = (r, c) => ALIGN > 0 && Math.abs(r - ALIGN) <= 2 && Math.abs(c - ALIGN) <= 2
+    const centers = alignCenters(ver, s)
+    const inAlign = (r, c) => centers.some(([ar, ac]) => Math.abs(r - ar) <= 2 && Math.abs(c - ac) <= 2)
 
     // 数据区：圆点
     let dots = ''
@@ -281,11 +330,11 @@
       eyes += `<rect x="${c0 + q}" y="${r0 + q}" width="7" height="7" rx="2.1" fill="none" stroke="${dark}" stroke-width="1"/>`
         + `<rect x="${c0 + q + 2}" y="${r0 + q + 2}" width="3" height="3" rx="1" fill="${dark}"/>`
     }
-    // 校正小眼（V2+）
+    // 校正小眼（V2+，V7+ 为多眼）
     let alignEye = ''
-    if (ALIGN > 0) {
-      alignEye = `<rect x="${ALIGN + q - 2}" y="${ALIGN + q - 2}" width="5" height="5" rx="1.5" fill="none" stroke="${dark}" stroke-width="0.9"/>`
-        + `<circle cx="${ALIGN + q + 0.5}" cy="${ALIGN + q + 0.5}" r="0.58" fill="${dark}"/>`
+    for (const [ar, ac] of centers) {
+      alignEye += `<rect x="${ac + q - 2}" y="${ar + q - 2}" width="5" height="5" rx="1.5" fill="none" stroke="${dark}" stroke-width="0.9"/>`
+        + `<circle cx="${ac + q + 0.5}" cy="${ar + q + 0.5}" r="0.58" fill="${dark}"/>`
     }
 
     return `<svg class="qr" width="${sizePx}" height="${sizePx}" viewBox="0 0 ${n} ${n}" aria-label="接收链接二维码">` +

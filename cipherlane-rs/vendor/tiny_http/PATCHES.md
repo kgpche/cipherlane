@@ -64,6 +64,10 @@ Rust 化后缺失，构成局域网内单主机即可打瘫服务的 slowloris �
   页面加载的对照：整机钉在 4 核上加载页面 60 次，修复前约 1/4 停在 loading，修复后
   0/60；browser 套件钉在 4 核上连跑 6 次，修复前每次都有页面加载超时，修复后全绿。
 
+### 5. `Cargo.toml` + `src/ssl/rustls.rs` —— `ssl-rustls` 升级到 `rustls 0.23`
+
+- 复用主 crate 已引入的 `rustls 0.23`（`ring` + `rustls::pki_types::pem::PemObject`），移除对旧版 `rustls 0.20` 与 `rustls-pemfile` 的依赖，零额外依赖解锁可选局域网 HTTPS。
+
 ## 未改动
 
 - 协议解析、请求/响应语义、keep-alive、100-continue、SSL 特性全部保持上游原样。

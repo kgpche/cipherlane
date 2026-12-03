@@ -988,3 +988,56 @@ fn version_flag() {
     assert!(help.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))), "--help 的标题行也应带真实版本号：{help}");
 }
 
+// ============================================================
+// 13) send-text - 从标准输入读取 + 无效目标/校验失败不泄漏服务端房间
+// ============================================================
+#[test]
+fn send_text_stdin_and_no_room_leak() {
+    use std::io::Write;
+    let _g = common::serial();
+    let srv = common::spawn_server(&[]);
+
+    // 13a) 目标离线时不建房，服务端 rooms 保持 0
+    let (code, _out) = run_cli(&srv.url(), &["send-text", "nope", "--to", "10.255.255.9"]);
+    assert_ne!(code, 0, "离线目标应失败");
+    let v = common::http(srv.port, "GET", "/api/version", &[], None).expect("version").json();
+    assert_eq!(v["rooms"].as_u64(), Some(0), "离线目标失败后不应在服务端残留空房间: {v}");
+
+    // 13b) send-text - 从 stdin 读取敏感文本，收端逐字节一致
+    let secret = format!("stdin-secret-line1\n中文密码#{}", now_millis());
+    let mut child = Command::new(common::cli_bin())
+        .args(["send-text", "-", "--server", &srv.url()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn send-text -");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(secret.as_bytes()).expect("写 stdin");
+    }
+    let out_buf = Arc::new(Mutex::new(String::new()));
+    let mut stdout = child.stdout.take().expect("stdout");
+    let ob = out_buf.clone();
+    let reader = thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            ob.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let link = wait_until(Duration::from_secs(15), "stdin send-text 链接", || {
+        extract_link(&out_buf.lock().unwrap()).is_some()
+    });
+    let _ = link;
+    let link = extract_link(&out_buf.lock().unwrap()).expect("link");
+    let (rcode, rout) = run_cli(&srv.url(), &["recv", &link]);
+    assert_eq!(rcode, 0, "recv stdin 文本失败:\n{rout}");
+    assert_eq!(rout, secret, "stdin 发送的文本应逐字节一致");
+    let status = child.wait().expect("等待发送方退出");
+    let _ = reader.join();
+    assert!(status.success(), "发送方应成功退出");
+}
+

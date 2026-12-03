@@ -33,8 +33,8 @@ fn read_text(path: &Path) -> String {
 fn rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
-        .display()
-        .to_string()
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// 归一化路径（不触碰文件系统）：折叠 `.` 与 `..`。

@@ -730,10 +730,27 @@ fn is_trusted_lan(ip: &str) -> bool {
     false
 }
 
+fn is_virtual_or_vpn_iface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "utun",
+        "tailscale", "zt", "vmnet", "vboxnet", "cni", "flannel", "podman",
+        "cilium", "kube", "lo",
+    ];
+    if PREFIXES.iter().any(|p| n.starts_with(p)) {
+        return true;
+    }
+    const SUBSTRINGS: &[&str] = &["wsl", "vethernet", "virtualbox", "vmware", "hyper-v", "wireguard", "tailscale", "zerotier"];
+    SUBSTRINGS.iter().any(|s| n.contains(s))
+}
+
 #[test]
 fn g12_default_binding() {
     let _g = common::serial();
-    // HOST="" = 自动绑定回环 + RFC1918 网卡
+    // HOST="" = 自动绑定回环 + 非虚拟/非 VPN 的 RFC1918 局域网网卡
     let srv = common::spawn_server(&[("HOST", "")]);
     thread::sleep(Duration::from_millis(400));
     let out = srv.stdout();
@@ -745,7 +762,7 @@ fn g12_default_binding() {
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
-            if !ip.is_empty() {
+            if !ip.is_empty() && !shown.contains(&ip) {
                 shown.push(ip);
             }
         }
@@ -754,21 +771,26 @@ fn g12_default_binding() {
     for ip in &shown {
         assert!(is_trusted_lan(ip), "默认绑定面出现非信任网段地址: {ip}\n{out}");
     }
-    // 不只看横幅：本机此刻每一个 RFC1918 地址上都必须真的有人接受连接——别的设备只能
-    // 通过这些地址访问（地址后到的情况由 g29 覆盖，这里管"启动时就在的地址一个不漏"）
+    // 物理局域网 RFC1918 地址必须全部监听；Docker/VPN 等虚拟网卡地址默认不得监听
     let mut private: Vec<String> = Vec::new();
+    let mut virtual_only: Vec<String> = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for i in ifaces {
             if let std::net::IpAddr::V4(v4) = i.ip() {
                 if !v4.is_loopback() && v4.is_private() {
                     let a = v4.to_string();
-                    if !private.contains(&a) {
+                    if is_virtual_or_vpn_iface(&i.name) {
+                        if !virtual_only.contains(&a) {
+                            virtual_only.push(a);
+                        }
+                    } else if !private.contains(&a) {
                         private.push(a);
                     }
                 }
             }
         }
     }
+    virtual_only.retain(|a| !private.contains(a));
     let p = srv.port;
     for ip in &private {
         let up = common::wait_until(Duration::from_secs(8), || {
@@ -776,8 +798,22 @@ fn g12_default_binding() {
         });
         assert!(up.is_some(), "本机的局域网地址 {ip} 没有被监听（横幅只列了 {shown:?}）");
     }
+    for vip in &virtual_only {
+        assert!(
+            !common::tcp_accepts(vip, p, Duration::from_millis(200)),
+            "虚拟/VPN 网卡地址 {vip} 默认不应被监听（横幅 {shown:?}）"
+        );
+    }
+    if !private.is_empty() {
+        assert!(out.contains("手机扫码打开"), "存在局域网地址时启动横幅应输出二维码提示:\n{out}");
+    }
     assert!(common::tcp_accepts("127.0.0.1", p, Duration::from_millis(300)), "回环必须监听");
-    ok(&format!("默认绑定面仅回环/RFC1918，且本机 {} 个局域网地址全部可达（横幅 {}）", private.len(), shown.join(", ")));
+    ok(&format!(
+        "默认绑定面仅回环/物理 RFC1918（{} 个可达，已排除 {} 个虚拟/VPN 地址；横幅 {}）",
+        private.len(),
+        virtual_only.len(),
+        shown.join(", ")
+    ));
 }
 
 // ==================== group 13) 长轮询并发上限 ====================
@@ -972,12 +1008,68 @@ fn g19_host_origin() {
         &json!({ "token": "z".repeat(24) }),
     );
     assert_status(&evil_adopt, 403, "跨站 Origin 的 adopt 应 403");
+    // 跨公网 IP / 跨端口 Origin 与 Sec-Fetch-Site: cross-site / 非 JSON Content-Type 均须拒绝（CSRF 加固）
+    assert_status(
+        &post_json(
+            p,
+            "/api/adopt",
+            &[("Host", format!("127.0.0.1:{p}")), ("Origin", "http://45.33.32.156".into())],
+            &json!({ "token": "z".repeat(24) }),
+        ),
+        403,
+        "公网 IP Origin 的 adopt 应 403",
+    );
+    assert_status(
+        &post_json(
+            p,
+            "/api/adopt",
+            &[("Host", format!("127.0.0.1:{p}")), ("Origin", "http://127.0.0.1:3000".into())],
+            &json!({ "token": "z".repeat(24) }),
+        ),
+        403,
+        "跨端口 Origin 的 adopt 应 403",
+    );
+    assert_status(
+        &get_h(p, "/api/devices", &[("Sec-Fetch-Site", "cross-site".into())]),
+        403,
+        "Sec-Fetch-Site: cross-site 应 403",
+    );
+    let plain_adopt = common::http(
+        p,
+        "POST",
+        "/api/adopt",
+        &[("Content-Type", "text/plain")],
+        Some(br#"{"token":"12345678901234567890"}"#),
+    )
+    .expect("plain adopt");
+    assert_status(&plain_adopt, 415, "非 application/json 的 adopt 应 415");
     assert_status(
         &get_h(p, "/api/version", &[("Origin", format!("http://127.0.0.1:{p}"))]),
         200,
         "同源 Origin 应放行",
     );
-    ok("Host/Origin：域名 Host 403 / IP Host 200 / 跨站 Origin 403 / 同源放行 / 静态页不受限");
+    // ack 凭证不得被后续无凭证请求覆写
+    let ack_room = create_room(p);
+    let proof = "a".repeat(64);
+    assert_status(&post_ack(p, &ack_room, Some(&proof)), 200, "首次带凭证 ack");
+    assert_status(&post_ack(p, &ack_room, None), 200, "二次无凭证 ack");
+    assert_eq!(
+        get(p, &format!("/api/rooms/{}/state", ack_room.id)).json()["ackProof"].as_str(),
+        Some(proof.as_str()),
+        "已有 ackProof 不得被后续无凭证 ack 抹掉"
+    );
+    // 可续传模式拉取分片应同步推进 pulled（供发送端进度条展示）
+    let pull_room = create_room(p);
+    assert_status(&post_chunk(p, &pull_room, b"m0"), 200, "chunk 0");
+    assert_status(&post_chunk(p, &pull_room, b"d1"), 200, "chunk 1");
+    assert_status(&get_h(p, &format!("/api/rooms/{}/chunk?i=0", pull_room.id), &[("X-Resume", "1".into())]), 200, "resume pull 0");
+    assert_status(&get_h(p, &format!("/api/rooms/{}/chunk?i=1", pull_room.id), &[("X-Resume", "1".into())]), 200, "resume pull 1");
+    assert_eq!(
+        get(p, &format!("/api/rooms/{}/state", pull_room.id)).json()["pulled"].as_u64(),
+        Some(2),
+        "可续传拉取后 pulled 应推进到 2"
+    );
+    ok("Host/Origin 严格同源 + Content-Type + Sec-Fetch-Site + ackProof 防覆写 + 可续传 pulled");
 }
 
 // ==================== group 20) /api/update 缓存 + semver ====================
@@ -1486,5 +1578,181 @@ fn g33_version_flag() {
         assert!(out.stderr.is_empty(), "{flag} 不该往 stderr 写东西：{:?}", String::from_utf8_lossy(&out.stderr));
     }
     ok(&format!("--version / -V 输出「{expect}」"));
+}
+
+#[test]
+fn g34_offer_v3_ephemeral_and_tls() {
+    let _g = common::serial();
+    // 1) 协议 v3 邀请与接受双向临时公钥（eph / offerEph）+ 非法 eph 拒收
+    {
+        let srv = common::spawn_server(&[]);
+        let p = srv.port;
+        let peer = gen_identity();
+        let peer_pub = common::b64u(&peer.pk);
+        let reg = post_json(p, "/api/presence", &[], &json!({ "name": "v3-peer", "pub": peer_pub }));
+        assert_status(&reg, 200, "注册设备");
+        let secret = reg.json()["secret"].as_str().unwrap().to_string();
+
+        let room = create_room(p);
+        let sender_pub = common::b64u(&gen_identity().pk);
+        let eph_a_pub = common::b64u(&gen_identity().pk);
+        let eph_b_pub = common::b64u(&gen_identity().pk);
+
+        // 非法 eph 必须 400 bad-eph
+        let bad = post_json(
+            p,
+            &format!("/api/rooms/{}/offer", room.id),
+            &[("X-Room-Token", room.token.clone())],
+            &json!({ "to": "127.0.0.1", "pub": sender_pub, "eph": "not-32-bytes", "hint": "AA" }),
+        );
+        assert_status(&bad, 400, "非法 offer eph 必须拒绝");
+        assert_eq!(bad.json()["error"], "bad-eph");
+
+        // 合法 v3 offer 带 eph
+        let off = post_json(
+            p,
+            &format!("/api/rooms/{}/offer", room.id),
+            &[("X-Room-Token", room.token.clone())],
+            &json!({ "to": "127.0.0.1", "pub": sender_pub, "eph": eph_a_pub, "hint": "AA" }),
+        );
+        assert_status(&off, 200, "v3 offer 投递");
+        let offer_id = off.json()["offer"].as_str().unwrap().to_string();
+
+        // GET /api/offers 必须透出 eph
+        let list = get_h(p, "/api/offers", &[("X-Device-Secret", secret.clone())]);
+        assert_status(&list, 200, "拉取 offers");
+        let offers = list.json()["offers"].as_array().unwrap().clone();
+        let got_off = offers.iter().find(|o| o["id"] == offer_id).expect("应含刚投递的 offer");
+        assert_eq!(got_off["eph"].as_str(), Some(eph_a_pub.as_str()), "GET /api/offers 必须透出 sender eph");
+
+        // accept 带非法 eph 必须 400 bad-eph（且不消费 offer）
+        let bad_acc = post_json(
+            p,
+            &format!("/api/offers/{offer_id}/accept"),
+            &[("X-Device-Secret", secret.clone())],
+            &json!({ "eph": "bad" }),
+        );
+        assert_status(&bad_acc, 400, "非法 accept eph 必须拒绝");
+        assert_eq!(bad_acc.json()["error"], "bad-eph");
+
+        // accept 带合法 eph_b → state.offerEph 必须透出
+        let acc = post_json(
+            p,
+            &format!("/api/offers/{offer_id}/accept"),
+            &[("X-Device-Secret", secret.clone())],
+            &json!({ "eph": eph_b_pub }),
+        );
+        assert_status(&acc, 200, "v3 accept");
+        let st = get(p, &format!("/api/rooms/{}/state", room.id)).json();
+        assert_eq!(st["offer"], "accepted");
+        assert_eq!(st["offerEph"].as_str(), Some(eph_b_pub.as_str()), "state 必须透出接收端临时公钥 offerEph");
+    }
+
+    // 2) 可选原生 HTTPS（TLS_CERT / TLS_KEY）：配置不全立刻失败退出；有效证书全链路 HTTPS + CLI 互通
+    let dir = common::unique_dir("cl-tls");
+    let cert_path = dir.join("server.crt");
+    let key_path = dir.join("server.key");
+    let out_half = Command::new(common::server_bin())
+        .env("PORT", common::free_port().to_string())
+        .env("HOST", "127.0.0.1")
+        .env("TLS_CERT", &cert_path)
+        .env_remove("TLS_KEY")
+        .output()
+        .expect("运行半配 TLS_CERT");
+    assert!(!out_half.status.success(), "仅设 TLS_CERT 未设 TLS_KEY 必须报错退出");
+
+    // 若本机有 openssl，签发临时 CA + 服务端叶证书（模拟 mkcert / 内网 CA）做真机 HTTPS + CLI CA 验证
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.crt");
+    let csr_path = dir.join("server.csr");
+    let ext_path = dir.join("server.ext");
+    let _ = fs::write(
+        &ext_path,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    );
+    let gen_ca = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1", "-subj", "/CN=CipherLane Test CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", ca_key.to_str().unwrap(),
+            "-out", ca_cert.to_str().unwrap(),
+        ])
+        .output();
+    let gen_leaf = gen_ca.ok().filter(|o| o.status.success()).and_then(|_| {
+        let csr = Command::new("openssl")
+            .args([
+                "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-subj", "/CN=localhost",
+                "-keyout", key_path.to_str().unwrap(),
+                "-out", csr_path.to_str().unwrap(),
+            ])
+            .output()
+            .ok()?;
+        if !csr.status.success() {
+            return None;
+        }
+        Command::new("openssl")
+            .args([
+                "x509", "-req", "-days", "1",
+                "-in", csr_path.to_str().unwrap(),
+                "-CA", ca_cert.to_str().unwrap(),
+                "-CAkey", ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-extfile", ext_path.to_str().unwrap(),
+                "-out", cert_path.to_str().unwrap(),
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    });
+    if gen_leaf.is_some() {
+        let port = common::free_port();
+        let log = dir.join("tls-srv.log");
+        let log_file = fs::File::create(&log).expect("log");
+        let mut child = Command::new(common::server_bin())
+            .env("PORT", port.to_string())
+            .env("HOST", "127.0.0.1")
+            .env("TLS_CERT", &cert_path)
+            .env("TLS_KEY", &key_path)
+            .stdout(std::process::Stdio::from(log_file.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(log_file))
+            .spawn()
+            .expect("启动 HTTPS server");
+        let ready = common::wait_until(Duration::from_secs(10), || {
+            common::tcp_accepts("127.0.0.1", port, Duration::from_millis(200)).then_some(())
+        });
+        assert!(ready.is_some(), "HTTPS server 未就绪: {}", fs::read_to_string(&log).unwrap_or_default());
+
+        let srv_url = format!("https://127.0.0.1:{port}");
+        // 未配 CA 时 CLI 必须拒连内网自签证书
+        let no_ca = Command::new(common::cli_bin())
+            .args(["devices", "--server", &srv_url])
+            .env_remove("CIPHERLANE_CA_CERT")
+            .output()
+            .expect("CLI 无 CA 连接");
+        assert!(!no_ca.status.success(), "无 CA 信任时 CLI 必须拒绝未知 CA 签发的 HTTPS 证书");
+
+        // 配 CIPHERLANE_CA_CERT 后 CLI 必须正常通过 HTTPS 与服务器通信
+        let with_ca = Command::new(common::cli_bin())
+            .args(["devices", "--server", &srv_url])
+            .env("CIPHERLANE_CA_CERT", &ca_cert)
+            .output()
+            .expect("CLI 带 CA 连接");
+        assert!(
+            with_ca.status.success(),
+            "CLI 带 CIPHERLANE_CA_CERT 应连上 HTTPS 服务: stdout={} stderr={}",
+            String::from_utf8_lossy(&with_ca.stdout),
+            String::from_utf8_lossy(&with_ca.stderr),
+        );
+        let log_txt = fs::read_to_string(&log).unwrap_or_default();
+        assert!(log_txt.contains("https://127.0.0.1:"), "HTTPS 启动日志应输出 https:// 地址:\n{log_txt}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = fs::remove_dir_all(&dir);
+    ok("协议 v3 双向临时公钥（eph/offerEph）+ 可选原生 HTTPS（TLS_CERT/TLS_KEY + CLI CA 信任）通过");
 }
 

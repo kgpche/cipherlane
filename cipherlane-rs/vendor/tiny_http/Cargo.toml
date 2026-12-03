@@ -48,11 +48,9 @@ version = "0.10"
 optional = true
 
 [dependencies.rustls]
-version = "0.20"
-optional = true
-
-[dependencies.rustls-pemfile]
-version = "0.2.1"
+version = "0.23"
+default-features = false
+features = ["ring", "std", "tls12"]
 optional = true
 
 [dependencies.zeroize]
@@ -77,6 +75,5 @@ ssl-openssl = [
 ]
 ssl-rustls = [
     "rustls",
-    "rustls-pemfile",
     "zeroize",
 ]

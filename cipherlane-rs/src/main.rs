@@ -118,6 +118,8 @@ struct Offer {
     from_ip: String,
     from_name: Option<String>,
     pub_: String,
+    eph: Option<String>,
+    accept_eph: Mutex<Option<String>>,
     hint: String,
     state: Mutex<String>,
     created_at: u128,
@@ -385,13 +387,19 @@ fn ct_eq(a: &str, b: &str) -> bool {
     }
     diff == 0
 }
-// 设备名：先剔除 C0/C1 控制字符（防终端转义注入），再 trim/slice，空名回落默认值
+// 设备名：先剔除 C0/C1 控制字符与 Unicode 双向覆盖符（防终端转义与 RTLO 伪装），再 trim/slice
 fn clean_device_name(raw: &str) -> String {
     let filtered: String = raw
         .chars()
         .filter(|c| {
             let n = *c as u32;
-            !(n <= 0x1f || (0x7f..=0x9f).contains(&n))
+            !(n <= 0x1f
+                || (0x7f..=0x9f).contains(&n)
+                || (0x202a..=0x202e).contains(&n)
+                || (0x2066..=0x2069).contains(&n)
+                || n == 0x200e
+                || n == 0x200f
+                || n == 0x061c)
         })
         .collect();
     let s: String = filtered.trim().chars().take(DEVICE_NAME_MAX).collect();
@@ -418,49 +426,110 @@ fn parse_strict_digits(raw: &str) -> Option<u64> {
     }
     Some(v)
 }
+// 解析 Host/Origin 的 authority 为归一化 (lowercase_host, effective_port)。
+// 拒绝 userinfo(@)、非法端口、空主机或非法 IPv6 括号。
+fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let raw = authority.trim();
+    if raw.is_empty() || raw.contains('@') {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (mut host, port) = if let Some(rest) = lower.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let h = rest[..end].to_string();
+        let tail = &rest[end + 1..];
+        let p = if tail.is_empty() {
+            default_port
+        } else {
+            let ps = tail.strip_prefix(':')?;
+            if ps.is_empty() || !ps.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            ps.parse::<u16>().ok()?
+        };
+        (h, p)
+    } else if lower.parse::<IpAddr>().is_ok() {
+        (lower, default_port)
+    } else if let Some((pre, ps)) = lower.rsplit_once(':') {
+        if ps.is_empty() || !ps.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (pre.to_string(), ps.parse::<u16>().ok()?)
+    } else {
+        (lower, default_port)
+    };
+    if host.ends_with('.') {
+        host.pop();
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
 // Host 头归一化：去端口 / 去 IPv6 方括号 / 小写 / 去尾点（对齐 v0.x Node 版 hostnameOf）
 fn hostname_of(host_header: &str) -> String {
-    let h = host_header.trim().to_ascii_lowercase();
-    if h.is_empty() {
-        return String::new();
-    }
-    if h.parse::<IpAddr>().is_ok() {
-        return h;
-    }
-    let mut out: String;
-    if let Some(rest) = h.strip_prefix('[') {
-        match rest.find(']') {
-            Some(end) => out = rest[..end].to_string(),
-            None => return String::new(),
+    parse_authority(host_header, 80).map(|(h, _)| h).unwrap_or_default()
+}
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
-    } else if let Some((pre, _)) = h.split_once(':') {
-        out = pre.to_string();
-    } else {
-        out = h.clone();
     }
-    if out.ends_with('.') {
-        out.pop();
-    }
-    out
 }
-fn host_allowed(host_header: &str, allowed: &HashSet<String>) -> bool {
+fn host_allowed(host_header: &str, allowed: &HashSet<String>, listeners: &HashSet<String>, wildcard: bool) -> bool {
     let h = hostname_of(host_header);
-    !h.is_empty() && (allowed.contains(&h) || h.parse::<IpAddr>().is_ok())
+    if h.is_empty() {
+        return false;
+    }
+    if allowed.contains(&h) || listeners.contains(&h) {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return wildcard || is_local_or_private_ip(ip);
+    }
+    false
 }
-// Origin/Referer 若存在，其 host 也必须在白名单内；缺失（CLI/同源 GET 被裁剪）直接放行
-fn origin_allowed(value: &str, allowed: &HashSet<String>) -> bool {
+// Origin/Referer 严格同源校验（防跨站 IP/跨端口 CSRF）：
+// 缺失时放行（CLI/同源被裁剪）；存在时必须为 http/https 且 (host, port) 与本次请求 Host 完全一致。
+fn origin_matches_host(value: &str, host_header: &str) -> bool {
     let raw = value.trim();
     if raw.is_empty() {
         return true;
     }
-    match raw.split_once("://") {
-        Some((_, rest)) => {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let hostport = authority.rsplit('@').next().unwrap_or(authority);
-            host_allowed(hostport, allowed)
-        }
-        None => false,
-    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some(v) => v,
+        None => return false,
+    };
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let orig = match parse_authority(authority, default_port) {
+        Some(v) => v,
+        None => return false,
+    };
+    let host = match parse_authority(host_header, default_port) {
+        Some(v) => v,
+        None => return false,
+    };
+    orig == host
+}
+// Sec-Fetch-Site 存在时仅放行同源或直接导航（阻断跨站/跨端口浏览请求）
+fn sec_fetch_site_allowed(value: &str) -> bool {
+    let v = value.trim();
+    v.is_empty() || v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none")
+}
+// JSON POST 接口要求 Content-Type 为 application/json（阻断 HTML 表单与 no-cors text/plain CSRF）
+fn is_json_content_type(req: &tiny_http::Request) -> bool {
+    let ct = hdr(req, "Content-Type");
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/json")
 }
 fn etag_matches(header: &str, etag: &str) -> bool {
     let h = header.trim();
@@ -535,20 +604,24 @@ fn conn_alive(server_port: u16, remote: Option<SocketAddr>) -> bool {
     };
     let needle = format!("{}:{}", hex_le(&remote.ip()), format!("{:04X}", remote.port()));
     let lport = format!("{:04X}", server_port);
-    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let content = match std::fs::read_to_string(f) {
-            Ok(c) => c,
-            Err(_) => return true, // 非 Linux：保守视为存活
-        };
-        for line in content.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 4 {
-                continue;
-            }
-            let (local, peer, st) = (cols[1], cols[2], cols[3]);
-            if peer == needle && local.rsplit(':').next() == Some(lport.as_str()) {
-                return st == "01"; // ESTABLISHED
-            }
+    // 仅读与远端地址族对应的表：IPv4 查 /proc/net/tcp，IPv6 查 /proc/net/tcp6
+    //（旧实现在 IPv6 禁用的内核上遍历到 /proc/net/tcp6 读失败会误返回 true）
+    let table = match remote.ip() {
+        IpAddr::V4(_) => "/proc/net/tcp",
+        IpAddr::V6(_) => "/proc/net/tcp6",
+    };
+    let content = match std::fs::read_to_string(table) {
+        Ok(c) => c,
+        Err(_) => return true, // 非 Linux：保守视为存活
+    };
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (local, peer, st) = (cols[1], cols[2], cols[3]);
+        if peer == needle && local.rsplit(':').next() == Some(lport.as_str()) {
+            return st == "01"; // ESTABLISHED
         }
     }
     false // 未找到连接：已关闭
@@ -595,7 +668,7 @@ fn pending_offers_for(world: &World, ip: &str) -> Vec<serde_json::Value> {
         if let Some(o) = &inner.offer {
             if o.to_ip == ip && *o.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == "pending" && now.saturating_sub(o.created_at) <= OFFER_TTL_MS {
                 list.push(serde_json::json!({
-                    "id": o.id, "room": room.id, "pub": o.pub_, "hint": o.hint,
+                    "id": o.id, "room": room.id, "pub": o.pub_, "eph": o.eph, "hint": o.hint,
                     "from": { "ip": o.from_ip, "name": o.from_name },
                 }));
             }
@@ -706,6 +779,9 @@ fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bo
         if inner.resumable {
             if let Some(c) = inner.buffer.get(&i).cloned() {
                 inner.receiver_seen = true;
+                if i + 1 > inner.pulled {
+                    inner.pulled = i + 1;
+                }
                 touch(room);
                 return Pull::Done(c.as_ref().clone());
             }
@@ -863,8 +939,15 @@ fn read_line_from<R: Read>(r: &mut R, cap: usize) -> Result<String, String> {
 // Content-Length 与 chunked，总量不超过 UPDATE_BODY_MAX。超时由调用方在
 // TcpStream 上预设（连接建立后设置，TLS 包装前）。
 fn http_get_on<R: Read + Write>(sock: &mut R, u: &UpdateUrl) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
-    let hostport = if u.host.contains(':') { format!("[{}]:{}", u.host, u.port) } else { format!("{}:{}", u.host, u.port) };
-    write!(sock, "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cipherlane/{}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n", u.path, hostport, VERSION)
+    let default_port: u16 = if u.tls { 443 } else { 80 };
+    let host_hdr = if u.port == default_port {
+        if u.host.contains(':') { format!("[{}]", u.host) } else { u.host.clone() }
+    } else if u.host.contains(':') {
+        format!("[{}]:{}", u.host, u.port)
+    } else {
+        format!("{}:{}", u.host, u.port)
+    };
+    write!(sock, "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cipherlane/{}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n", u.path, host_hdr, VERSION)
         .map_err(|e| e.to_string())?;
     // ---- 状态行 + 响应头 ----
     let status_line = read_line_from(sock, UPDATE_HEAD_MAX)?;
@@ -939,8 +1022,12 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
 fn fetch_url_text(url: &str, timeout: Duration) -> Result<String, String> {
     let cfg = tls_client_config();
     let mut current = url.to_string();
+    let initial_tls = parse_update_url(url).map(|u| u.tls).unwrap_or(false);
     for _ in 0..=UPDATE_REDIRECTS {
         let u = parse_update_url(&current).ok_or_else(|| "bad-update-url".to_string())?;
+        if initial_tls && !u.tls {
+            return Err("更新源不允许从 HTTPS 降级重定向到 HTTP".into());
+        }
         let addr = format!("{}:{}", u.host, u.port);
         let mut stream = None;
         for a in addr.to_socket_addrs().map_err(|e| e.to_string())? {
@@ -1062,11 +1149,29 @@ fn clamp_poll_ms(ms: u64) -> u64 {
     ms.clamp(200, 3_600_000)
 }
 
+// 可选局域网 HTTPS 证书对（由 TLS_CERT + TLS_KEY 加载，零额外进程依赖）
+#[derive(Clone)]
+struct TlsFiles {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
 // 绑定一个地址、登记进监听器表并起它的泵线程。调用方负责持有 BIND_LOCK。
 // Err 是给用户看的错误文本；失败时不会留下半登记的状态。
 fn bind_listener(ctx: &Arc<Ctx>, ip: &str) -> Result<Arc<Server>, String> {
     let bind = format!("{}:{}", ip, ctx.port);
-    let server = Server::http(bind.as_str()).map(Arc::new).map_err(|e| e.to_string())?;
+    let server = match &ctx.tls {
+        Some(tls) => Server::https(
+            bind.as_str(),
+            tiny_http::SslConfig {
+                certificate: tls.cert.clone(),
+                private_key: tls.key.clone(),
+            },
+        ),
+        None => Server::http(bind.as_str()),
+    }
+    .map(Arc::new)
+    .map_err(|e| e.to_string())?;
     let pumped = Arc::clone(&server);
     let queue = Arc::clone(&ctx.queue);
     let pump_ctx = Arc::clone(ctx);
@@ -1127,8 +1232,10 @@ fn ensure_listeners_if(ctx: &Arc<Ctx>, allowed: bool) {
                 let mut failed = BIND_FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let recovered = failed.contains(&ip);
                 failed.retain(|x| *x != ip);
+                let scheme = if ctx.tls.is_some() { "https" } else { "http" };
                 println!(
-                    "  →  http://{}:{}（{}）",
+                    "  →  {}://{}:{}（{}）",
+                    scheme,
                     ip,
                     ctx.port,
                     if recovered { "重新监听" } else { "网卡地址已就绪，开始监听" }
@@ -1180,8 +1287,13 @@ struct Ctx {
     world: Arc<World>,
     statics: Vec<(&'static str, StaticFile)>,
     limits: Limits,
-    // Host/Origin 白名单（IP 字面量动态放行，其余按集合）
+    // Host/Origin 白名单（回环/私网/已监听 IP 动态放行，其余按集合）
     allowed_hosts: HashSet<String>,
+    // 显式 HOST=0.0.0.0 或 :: 时允许任意 IP 字面量 Host
+    wildcard_bind: bool,
+    // 停机令牌：启动时从 CIPHERLANE_SHUTDOWN_TOKEN 读入，运行期由 /api/adopt 在锁内原子写入
+    //（禁止在多线程中调用 std::env::set_var，避免 POSIX UB 与并发接管竞态）
+    shutdown_token: Mutex<String>,
     update: Mutex<UpdateState>,
     update_cond: Condvar,
     // 监听器表（地址 → Server）与所有监听器共用的请求队列，见"监听器（动态绑定）"
@@ -1190,6 +1302,8 @@ struct Ctx {
     port: u16,
     // HOST 未设：动态补绑后到的网卡地址；显式 HOST：只监听该地址（绑不上直接退出）
     dynamic: bool,
+    // 可选 TLS 证书/私钥（TLS_CERT + TLS_KEY 同时设置时启用 HTTPS）
+    tls: Option<TlsFiles>,
 }
 
 fn decorate_static<R: Read>(mut resp: Response<R>, f: &StaticFile) -> Response<R> {
@@ -1238,13 +1352,22 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
     let ip = client_ip(&req);
     let w = &ctx.world;
 
-    // ---- /api/* Host/Origin 闸门（防 DNS rebinding 与跨站 CSRF；静态页不受限） ----
+    // ---- /api/* Host/Origin/Sec-Fetch-Site 闸门（防 DNS rebinding 与跨站/跨端口 CSRF；静态页不受限） ----
     if path == "/api" || path.starts_with("/api/") {
-        if !host_allowed(&hdr(&req, "Host"), &ctx.allowed_hosts) {
+        let host_hdr = hdr(&req, "Host");
+        let bound_ips: HashSet<String> = ctx
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        if !host_allowed(&host_hdr, &ctx.allowed_hosts, &bound_ips, ctx.wildcard_bind) {
             return jerr(req, 403, "bad-host");
         }
-        if !origin_allowed(&hdr(&req, "Origin"), &ctx.allowed_hosts)
-            || !origin_allowed(&hdr(&req, "Referer"), &ctx.allowed_hosts)
+        if !origin_matches_host(&hdr(&req, "Origin"), &host_hdr)
+            || !origin_matches_host(&hdr(&req, "Referer"), &host_hdr)
+            || !sec_fetch_site_allowed(&hdr(&req, "Sec-Fetch-Site"))
         {
             return jerr(req, 403, "bad-origin");
         }
@@ -1266,6 +1389,9 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
 
     // ---- POST /api/presence ----
     if path == "/api/presence" && method == "POST" {
+        if !is_json_content_type(&req) {
+            return jerr(req, 415, "bad-content-type");
+        }
         let body = match read_body(&mut req, 2048) {
             Some(b) => b,
             None => return jerr(req, 400, "bad-body"),
@@ -1320,6 +1446,9 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
         if !local {
             return jerr(req, 403, "forbidden");
         }
+        if !is_json_content_type(&req) {
+            return jerr(req, 415, "bad-content-type");
+        }
         let body = read_body(&mut req, 1024).unwrap_or_default();
         let new_token = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
@@ -1328,11 +1457,14 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
         if new_token.len() < 16 {
             return jerr(req, 400, "bad-token");
         }
-        let current = std::env::var("CIPHERLANE_SHUTDOWN_TOKEN").unwrap_or_default();
-        if !current.is_empty() {
-            return jerr(req, 409, "already-managed");
+        {
+            let mut cur = ctx.shutdown_token.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cur.is_empty() {
+                drop(cur);
+                return jerr(req, 409, "already-managed");
+            }
+            *cur = new_token;
         }
-        std::env::set_var("CIPHERLANE_SHUTDOWN_TOKEN", new_token.clone());
         println!("[panel] 已被本机托盘接管（令牌交接）");
         return json_resp(req, 200, serde_json::json!({ "ok": true }).to_string());
     }
@@ -1350,19 +1482,30 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
             let listeners = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             lan_addresses().iter().map(|a| a.to_string()).find(|a| listeners.contains_key(a))
         };
-        return json_resp(req, 200, serde_json::json!({ "version": VERSION, "rooms": rooms, "startedAt": w.started_at, "lan": lan }).to_string());
+        return json_resp(
+            req,
+            200,
+            serde_json::json!({ "version": VERSION, "rooms": rooms, "startedAt": w.started_at, "lan": lan, "tls": ctx.tls.is_some() })
+                .to_string(),
+        );
     }
 
     // ---- POST /api/shutdown：仅本机 + 会话停机令牌 ----
     if path == "/api/shutdown" && method == "POST" {
-        let token = std::env::var("CIPHERLANE_SHUTDOWN_TOKEN").unwrap_or_default();
+        let local = ip == "127.0.0.1" || ip == "::1";
+        if !local {
+            return jerr(req, 403, "forbidden");
+        }
+        if !is_json_content_type(&req) {
+            return jerr(req, 415, "bad-content-type");
+        }
+        let token = ctx.shutdown_token.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let body = read_body(&mut req, 1024).unwrap_or_default();
         let sent = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|j| j.get("token").and_then(|v| v.as_str().map(String::from)))
             .unwrap_or_default();
-        let local = ip == "127.0.0.1" || ip == "::1";
-        if token.len() < 16 || !ct_eq(&sent, &token) || !local {
+        if token.len() < 16 || !ct_eq(&sent, &token) {
             return jerr(req, 403, "forbidden");
         }
         json_resp(req, 200, "{\"ok\":true}".into());
@@ -1480,39 +1623,64 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
                 Some(r) => r,
                 None => return jerr(req, 410, "gone"),
             };
-            {
-                let inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let offer = match &inner.offer {
-                    Some(o) if o.id == offer_id => o.clone(),
-                    _ => return jerr(req, 410, "gone"),
-                };
-                if *offer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != "pending" || offer.to_ip != ip {
-                    return jerr(req, 410, "gone");
+            let body = read_body(&mut req, 1024).unwrap_or_default();
+            // 可选接收端临时公钥 eph（协议 v3 双向临时密钥前向保密）；无体/非 JSON 兼容旧版客户端
+            let accept_eph = if parts[1] == "accept" && !body.is_empty() {
+                match serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|j| j.get("eph").and_then(|v| v.as_str()).map(String::from))
+                {
+                    Some(e) => {
+                        if !valid_pub(&e) {
+                            return jerr(req, 400, "bad-eph");
+                        }
+                        Some(e)
+                    }
+                    None => None,
                 }
-            }
-            let _ = read_body(&mut req, 1024);
-            // 读包期间房间可能已被 DELETE/清扫销毁（roomAlive 语义）
-            if room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead {
+            } else {
+                None
+            };
+            // 在同一把 room.inner 锁内完成 dead / offer 归属 / pending 状态检查与迁移（消除 TOCTOU）
+            let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.dead {
+                drop(inner);
                 return jerr(req, 410, "gone");
             }
-            touch(&room);
-            let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let offer_opt = inner.offer.clone();
-            if let Some(offer) = offer_opt {
-                if parts[1] == "accept" {
-                    *offer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = "accepted".into();
-                    println!("[offer] ✓ {} {} → {}", offer.id, offer.from_ip, ip);
-                    let rid = room.id.clone();
+            let offer = match &inner.offer {
+                Some(o) if o.id == offer_id => o.clone(),
+                _ => {
                     drop(inner);
-                    return json_resp(req, 200, serde_json::json!({ "ok": true, "room": rid }).to_string());
+                    return jerr(req, 410, "gone");
                 }
-                *offer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = "rejected".into();
-                inner.rejected_at = Some(now_ms());
-                println!("[offer] ✗ {} {} → {}", offer.id, offer.from_ip, ip);
+            };
+            if offer.to_ip != ip {
                 drop(inner);
-                return json_resp(req, 200, "{\"ok\":true}".into());
+                return jerr(req, 410, "gone");
             }
-            return jerr(req, 410, "gone");
+            let mut st = offer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *st != "pending" {
+                drop(st);
+                drop(inner);
+                return jerr(req, 410, "gone");
+            }
+            if parts[1] == "accept" {
+                *offer.accept_eph.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = accept_eph;
+                *st = "accepted".into();
+                drop(st);
+                let rid = room.id.clone();
+                drop(inner);
+                touch(&room);
+                println!("[offer] ✓ {} {} → {}", offer.id, offer.from_ip, ip);
+                return json_resp(req, 200, serde_json::json!({ "ok": true, "room": rid }).to_string());
+            }
+            *st = "rejected".into();
+            drop(st);
+            inner.rejected_at = Some(now_ms());
+            drop(inner);
+            touch(&room);
+            println!("[offer] ✗ {} {} → {}", offer.id, offer.from_ip, ip);
+            return json_resp(req, 200, "{\"ok\":true}".into());
         }
     }
 
@@ -1597,12 +1765,13 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
             if sub == "state" && method == "GET" {
                 let inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let offer_state = inner.offer.as_ref().map(|o| o.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+                let offer_eph = inner.offer.as_ref().and_then(|o| o.accept_eph.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
                 return json_resp(req, 200, serde_json::json!({
                     "posted": inner.posted, "head": inner.head, "pulled": inner.pulled,
                     "receiverSeen": inner.receiver_seen, "senderDone": inner.sender_done,
                     "acked": inner.acked, "ackProof": inner.ack_proof,
                     "resumable": inner.resumable, "through": inner.through,
-                    "offer": offer_state,
+                    "offer": offer_state, "offerEph": offer_eph,
                 }).to_string());
             }
 
@@ -1611,14 +1780,8 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
                 if !token_ok {
                     return jerr(req, 403, "bad-token");
                 }
-                {
-                    let inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if inner.offer.is_some() {
-                        return jerr(req, 409, "offer-exists");
-                    }
-                    if inner.posted > 0 {
-                        return jerr(req, 409, "late-offer");
-                    }
+                if !is_json_content_type(&req) {
+                    return jerr(req, 415, "bad-content-type");
                 }
                 let body = match read_body(&mut req, 8192) {
                     Some(b) => b,
@@ -1628,52 +1791,90 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
                     Ok(v) => v,
                     Err(_) => return jerr(req, 400, "bad-body"),
                 };
-                // 读包期间房间可能已被销毁（roomAlive 语义）
-                if room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead {
-                    return jerr(req, 410, "gone");
-                }
                 let to = j.get("to").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let pub_ = j.get("pub").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let eph = match j.get("eph") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => match v.as_str() {
+                        Some(s) if valid_pub(s) => Some(s.to_string()),
+                        _ => return jerr(req, 400, "bad-eph"),
+                    },
+                };
                 // hint 必须是 string 且 ≤4096：对齐 Node（缺失/非 string → 400 bad-hint）
                 let hint = match j.get("hint").and_then(|v| v.as_str()) {
                     Some(h) if h.len() <= 4096 => h.to_string(),
                     _ => return jerr(req, 400, "bad-hint"),
                 };
-                // 目标设备必须在线（能力校验；target 值本身不进入响应）
-                if !{ w.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&to).is_some_and(|d| device_alive(d)) } {
-                    return jerr(req, 404, "device-offline");
-                }
                 if !valid_pub(&pub_) {
                     return jerr(req, 400, "bad-pub");
                 }
-                {
-                    let rooms = w.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let pending = rooms.values().filter(|r| {
-                        let inner = r.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        inner.offer.as_ref().map(|o| *o.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == "pending" && o.to_ip == to).unwrap_or(false)
-                    }).count();
-                    if pending >= OFFERS_MAX {
-                        return jerr(req, 429, "too-many-offers");
-                    }
-                }
-                let sender = { w.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&ip).cloned() };
-                let from_name = sender.as_ref().filter(|d| device_alive(d)).map(|d| d.name.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+                let (to_online, from_name) = {
+                    let devices = w.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let to_ok = devices.get(&to).is_some_and(|d| device_alive(d));
+                    let fn_opt = devices
+                        .get(&ip)
+                        .filter(|d| device_alive(d))
+                        .map(|d| d.name.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+                    (to_ok, fn_opt)
+                };
                 let offer = Arc::new(Offer {
                     id: rand_hex16(),
                     to_ip: to.clone(),
                     from_ip: ip.clone(),
                     from_name,
                     pub_: pub_,
+                    eph,
+                    accept_eph: Mutex::new(None),
                     hint,
                     state: Mutex::new("pending".into()),
                     created_at: now_ms(),
                 });
                 let oid = offer.id.clone();
+                // 锁序：rooms → room.inner（与文件头约定一致），且不跨房间同时持两把 inner 锁。
                 {
+                    let rooms = w.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    {
+                        let inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if inner.dead {
+                            return jerr(req, 410, "gone");
+                        }
+                        if inner.offer.is_some() {
+                            return jerr(req, 409, "offer-exists");
+                        }
+                        if inner.posted > 0 {
+                            return jerr(req, 409, "late-offer");
+                        }
+                    }
+                    if !to_online {
+                        return jerr(req, 404, "device-offline");
+                    }
+                    let pending = rooms
+                        .values()
+                        .filter(|r| !Arc::ptr_eq(r, &room))
+                        .filter(|r| {
+                            let ri = r.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            ri.offer
+                                .as_ref()
+                                .map(|o| *o.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == "pending" && o.to_ip == to)
+                                .unwrap_or(false)
+                        })
+                        .count();
+                    if pending >= OFFERS_MAX {
+                        return jerr(req, 429, "too-many-offers");
+                    }
                     let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if inner.dead {
+                        return jerr(req, 410, "gone");
+                    }
+                    if inner.offer.is_some() {
+                        return jerr(req, 409, "offer-exists");
+                    }
+                    if inner.posted > 0 {
+                        return jerr(req, 409, "late-offer");
+                    }
                     inner.offer = Some(offer);
+                    w.offers_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(oid.clone(), room.id.clone());
                 }
-                w.offers_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(oid.clone(), room.id.clone());
                 touch(&room);
                 drop(w.offers_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 w.offers_cond.notify_all();
@@ -1808,11 +2009,10 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
 
             // POST progress —— 可续传模式：接收方上报已落盘分片数
             if sub == "progress" && method == "POST" {
-                let body = read_body(&mut req, 1024).unwrap_or_default();
-                // 读包期间房间可能已被销毁（roomAlive 语义）
-                if room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead {
-                    return jerr(req, 410, "gone");
+                if !is_json_content_type(&req) {
+                    return jerr(req, 415, "bad-content-type");
                 }
+                let body = read_body(&mut req, 1024).unwrap_or_default();
                 let through = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|j| j.get("through").and_then(|v| v.as_u64()));
@@ -1821,6 +2021,10 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
                     None => return jerr(req, 400, "bad-through"),
                 };
                 let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if inner.dead {
+                    drop(inner);
+                    return jerr(req, 410, "gone");
+                }
                 if !inner.resumable {
                     drop(inner);
                     return jerr(req, 409, "not-resumable");
@@ -1839,18 +2043,21 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
             // POST ack（可选密钥凭证 proof，供发送方本地核对）
             if sub == "ack" && method == "POST" {
                 let body = read_body(&mut req, 1024).unwrap_or_default();
-                // 读包期间房间可能已被销毁（roomAlive 语义）
-                if room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dead {
-                    return jerr(req, 410, "gone");
-                }
                 let proof = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|j| j.get("proof").and_then(|v| v.as_str().map(String::from)))
                     .filter(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()));
                 {
                     let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if inner.dead {
+                        drop(inner);
+                        return jerr(req, 410, "gone");
+                    }
                     inner.acked = true;
-                    inner.ack_proof = proof;
+                    // 已存在凭证时不再被后续无凭证或伪造 ack 覆写
+                    if inner.ack_proof.is_none() {
+                        inner.ack_proof = proof;
+                    }
                 }
                 touch(&room);
                 return json_resp(req, 200, "{\"ok\":true}".into());
@@ -1921,15 +2128,37 @@ fn parse_addrs_file(text: &str) -> Vec<std::net::Ipv4Addr> {
     }
     out
 }
+// 排除常见 VPN 隧道与容器/虚拟机网桥接口（它们常分配 RFC1918 地址，如 docker0 172.17.x / wg0 10.x）
+fn is_virtual_or_vpn_iface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "utun",
+        "tailscale", "zt", "vmnet", "vboxnet", "cni", "flannel", "podman",
+        "cilium", "kube", "lo",
+    ];
+    if PREFIXES.iter().any(|p| n.starts_with(p)) {
+        return true;
+    }
+    // Windows 常见虚拟网卡描述（WSL / Hyper-V / VirtualBox / VMware / WireGuard）
+    const SUBSTRINGS: &[&str] = &["wsl", "vethernet", "virtualbox", "vmware", "hyper-v", "wireguard", "tailscale", "zerotier"];
+    SUBSTRINGS.iter().any(|s| n.contains(s))
+}
 fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
     if let Ok(path) = std::env::var("CIPHERLANE_LAN_ADDRS_FILE") {
         if !path.is_empty() {
             return std::fs::read_to_string(&path).map(|s| parse_addrs_file(&s)).unwrap_or_default();
         }
     }
+    let allow_virtual = std::env::var("CIPHERLANE_ALLOW_VIRTUAL_IFACES").map(|v| v == "1").unwrap_or(false);
     let mut out: Vec<(Option<String>, std::net::Ipv4Addr)> = vec![];
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for i in ifaces {
+            if !allow_virtual && is_virtual_or_vpn_iface(&i.name) {
+                continue;
+            }
             if let std::net::IpAddr::V4(v4) = i.ip() {
                 if !v4.is_loopback() && v4.is_private() && !out.iter().any(|(_, a)| *a == v4) {
                     out.push((Some(i.name), v4));
@@ -1941,6 +2170,37 @@ fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
     // 默认路由网卡的地址排最前（lan 提示取 [0]）；同组内保持枚举顺序稳定
     out.sort_by_key(|(name, _)| if preferred.is_some() && *name == preferred { 0 } else { 1 });
     out.into_iter().map(|(_, a)| a).collect()
+}
+
+// 跨平台获取本机主机名（Linux /proc、Unix gethostname、环境变量 HOSTNAME/COMPUTERNAME）
+fn os_hostname() -> Option<String> {
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let h = s.trim().to_ascii_lowercase();
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let h = String::from_utf8_lossy(&buf[..end]).trim().to_ascii_lowercase();
+            if !h.is_empty() {
+                return Some(h);
+            }
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(s) = std::env::var(key) {
+            let h = s.trim().to_ascii_lowercase();
+            if !h.is_empty() {
+                return Some(h);
+            }
+        }
+    }
+    None
 }
 
 // Host/Origin 白名单：内置回环名 + 实际绑定地址/HOST（域名时）+ os.hostname()（含短名）
@@ -1957,12 +2217,7 @@ fn build_allowed_hosts(addrs: &[String], host_env: &str) -> HashSet<String> {
     if !host_env.is_empty() && host_env.parse::<IpAddr>().is_err() {
         set.insert(host_env);
     }
-    let os_host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()));
-    if let Some(h) = os_host {
+    if let Some(h) = os_hostname() {
         if let Some(short) = h.split('.').next() {
             set.insert(short.to_string());
         }
@@ -2077,6 +2332,29 @@ fn main() {
         build_allowed_hosts(&[host.clone()], &host)
     };
 
+    let wildcard_bind = host == "0.0.0.0" || host == "::";
+    let initial_shutdown_token = std::env::var("CIPHERLANE_SHUTDOWN_TOKEN").unwrap_or_default();
+    let tls_cert_path = std::env::var("TLS_CERT").ok().filter(|s| !s.is_empty());
+    let tls_key_path = std::env::var("TLS_KEY").ok().filter(|s| !s.is_empty());
+    let tls = match (tls_cert_path, tls_key_path) {
+        (Some(cp), Some(kp)) => {
+            let cert = std::fs::read(&cp).unwrap_or_else(|e| {
+                eprintln!("✗ 无法读取 TLS_CERT ({cp}): {e}");
+                std::process::exit(1);
+            });
+            let key = std::fs::read(&kp).unwrap_or_else(|e| {
+                eprintln!("✗ 无法读取 TLS_KEY ({kp}): {e}");
+                std::process::exit(1);
+            });
+            Some(TlsFiles { cert, key })
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!("✗ 启用 HTTPS 必须同时设置 TLS_CERT 与 TLS_KEY 环境变量");
+            std::process::exit(1);
+        }
+    };
+
     let ctx = Arc::new(Ctx {
         world: Arc::new(World {
             rooms: Mutex::new(HashMap::new()),
@@ -2093,12 +2371,15 @@ fn main() {
         statics: static_routes(),
         limits,
         allowed_hosts,
+        wildcard_bind,
+        shutdown_token: Mutex::new(initial_shutdown_token),
         update: Mutex::new(UpdateState::default()),
         update_cond: Condvar::new(),
         listeners: Mutex::new(HashMap::new()),
         queue: Arc::new(RequestQueue::new()),
         port,
         dynamic,
+        tls,
     });
 
     // ---- 绑定 ----
@@ -2185,8 +2466,20 @@ fn main() {
     println!("  服务器零知识：只中转密文，密钥永不离开收发双方的浏览器\n");
     let mut bound: Vec<String> = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect();
     bound.sort_by_key(|a| (a.as_str() != "127.0.0.1", a.parse::<IpAddr>().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))));
+    let scheme = if ctx.tls.is_some() { "https" } else { "http" };
     for ip in &bound {
-        println!("  →  http://{}:{}", ip, port);
+        println!("  →  {}://{}:{}", scheme, ip, port);
+    }
+    // 控制台二维码（手机扫码即达首页）：优先首选局域网地址
+    if let Some(primary_lan) = {
+        let listeners = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        lan_addresses().iter().map(|a| a.to_string()).find(|a| listeners.contains_key(a))
+    } {
+        let url = format!("{}://{}:{}", scheme, primary_lan, port);
+        if let Ok(qr) = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Low) {
+            print_banner_qr(&qr);
+            println!("  ↑ 手机扫码打开 {}\n", url);
+        }
     }
     if dynamic && bound.len() < 2 {
         println!("  （还没有局域网地址：连上 Wi-Fi / 插上网线后会自动开始监听，不需要重启）");
@@ -2194,6 +2487,36 @@ fn main() {
     println!("\n等待传输…（Ctrl+C 退出）");
     loop {
         std::thread::park();
+    }
+}
+
+// 启动横幅终端二维码：使用 Unicode 半块字符，行数减半、兼容深浅终端背景
+fn print_banner_qr(qr: &qrcodegen::QrCode) {
+    let size = qr.size();
+    let border = 2i32;
+    let total = size + border * 2;
+    let is_dark = |x: i32, y: i32| {
+        let rx = x - border;
+        let ry = y - border;
+        rx >= 0 && ry >= 0 && rx < size && ry < size && qr.get_module(rx, ry)
+    };
+    println!();
+    let mut y = 0;
+    while y < total {
+        let mut line = String::from("  \x1b[48;5;231m\x1b[38;5;16m");
+        for x in 0..total {
+            let top = is_dark(x, y);
+            let bot = if y + 1 < total { is_dark(x, y + 1) } else { false };
+            line.push(match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        line.push_str("\x1b[0m");
+        println!("{}", line);
+        y += 2;
     }
 }
 
@@ -2393,12 +2716,15 @@ mod tests {
             statics: static_routes(),
             limits: Limits { ip_rooms_max: PER_IP_ROOMS, ip_bytes_max: PER_IP_BYTES },
             allowed_hosts: HashSet::new(),
+            wildcard_bind: false,
+            shutdown_token: Mutex::new(String::new()),
             update: Mutex::new(UpdateState::default()),
             update_cond: Condvar::new(),
             listeners: Mutex::new(HashMap::new()),
             queue: Arc::new(RequestQueue::new()),
             port,
             dynamic: true,
+            tls: None,
         })
     }
 
@@ -2498,26 +2824,53 @@ mod tests {
     }
 
     #[test]
-    fn host_origin_gate_follows_node_rules() {
+    fn host_origin_gate_follows_strict_same_origin_rules() {
         let mut allowed = HashSet::new();
         for h in ["localhost", "127.0.0.1", "::1", "mybox.lan", "cipherlane-insecure.test"] {
             allowed.insert(h.to_string());
         }
-        // Host：IP 字面量动态放行；域名只在白名单；端口/大小写/尾点归一化
-        assert!(host_allowed("127.0.0.1:7777", &allowed));
-        assert!(host_allowed("[::1]:7777", &allowed));
-        assert!(host_allowed("::1", &allowed));
-        assert!(host_allowed("192.168.1.9:7777", &allowed));
-        assert!(host_allowed("LOCALHOST.:7777", &allowed));
-        assert!(host_allowed("mybox.lan:7777", &allowed));
-        assert!(!host_allowed("evil.example", &allowed));
-        assert!(!host_allowed("", &allowed));
-        // Origin/Referer：缺失放行；有值则 host 必须合法
-        assert!(origin_allowed("", &allowed));
-        assert!(origin_allowed("http://127.0.0.1:7777", &allowed));
-        assert!(origin_allowed("https://cipherlane-insecure.test:7777/page", &allowed));
-        assert!(!origin_allowed("https://evil.example", &allowed));
-        assert!(!origin_allowed("not-a-url", &allowed));
+        let listeners = HashSet::new();
+        // Host：回环/私网 IP 动态放行；公网陌生 IP 拒绝（除非 wildcard/已监听）；域名只在白名单
+        assert!(host_allowed("127.0.0.1:7777", &allowed, &listeners, false));
+        assert!(host_allowed("[::1]:7777", &allowed, &listeners, false));
+        assert!(host_allowed("::1", &allowed, &listeners, false));
+        assert!(host_allowed("192.168.1.9:7777", &allowed, &listeners, false));
+        assert!(host_allowed("LOCALHOST.:7777", &allowed, &listeners, false));
+        assert!(host_allowed("mybox.lan:7777", &allowed, &listeners, false));
+        assert!(!host_allowed("evil.example", &allowed, &listeners, false));
+        assert!(!host_allowed("45.33.32.156:7777", &allowed, &listeners, false));
+        assert!(host_allowed("45.33.32.156:7777", &allowed, &listeners, true));
+        assert!(!host_allowed("", &allowed, &listeners, false));
+        // Origin/Referer：缺失放行；有值则必须与 Host 严格同源（含端口）
+        assert!(origin_matches_host("", "127.0.0.1:7777"));
+        assert!(origin_matches_host("http://127.0.0.1:7777", "127.0.0.1:7777"));
+        assert!(origin_matches_host("https://cipherlane-insecure.test:7777/page", "cipherlane-insecure.test:7777"));
+        assert!(origin_matches_host("https://mybox.lan/panel", "mybox.lan"));
+        assert!(!origin_matches_host("https://evil.example", "127.0.0.1:7777"));
+        // 关键 CSRF 防护：跨公网 IP / 跨端口 / 跨 host（localhost vs 127.0.0.1）均须拒绝
+        assert!(!origin_matches_host("http://45.33.32.156", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("http://192.168.1.99:8080", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("http://127.0.0.1:3000", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("http://localhost:7777", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("http://user@127.0.0.1:7777", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("null", "127.0.0.1:7777"));
+        assert!(!origin_matches_host("not-a-url", "127.0.0.1:7777"));
+        // Sec-Fetch-Site
+        assert!(sec_fetch_site_allowed(""));
+        assert!(sec_fetch_site_allowed("same-origin"));
+        assert!(sec_fetch_site_allowed("none"));
+        assert!(!sec_fetch_site_allowed("cross-site"));
+        assert!(!sec_fetch_site_allowed("same-site"));
+    }
+
+    #[test]
+    fn virtual_and_vpn_ifaces_are_filtered() {
+        for bad in ["docker0", "br-1234abcd", "veth9a8b", "virbr0", "tun0", "wg0", "utun3", "tailscale0", "vmnet8", "vboxnet0", "vEthernet (WSL)"] {
+            assert!(is_virtual_or_vpn_iface(bad), "{bad} 应被识别为虚拟/VPN 网卡");
+        }
+        for good in ["eth0", "enp3s0", "wlan0", "wlp2s0", "en0", "Wi-Fi", "Ethernet"] {
+            assert!(!is_virtual_or_vpn_iface(good), "{good} 不应被误过滤");
+        }
     }
 
     #[test]
@@ -2534,6 +2887,7 @@ mod tests {
     #[test]
     fn device_name_control_chars_are_stripped() {
         assert_eq!(clean_device_name("evil\u{1b}[31m\u{0}line\nname\u{9b}"), "evil[31mlinename");
+        assert_eq!(clean_device_name("fake\u{202e}fdp.exe"), "fakefdp.exe");
         assert_eq!(clean_device_name("  \u{1b}\u{0}  "), "未命名设备");
         assert_eq!(clean_device_name("正常名字"), "正常名字");
         let long: String = "a".repeat(DEVICE_NAME_MAX + 5);

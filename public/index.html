@@ -9,12 +9,17 @@
 </head>
 <body>
 <header>
-  <h1>
-    <svg class="logo" viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="cl-slit-h"><rect width="100" height="100" fill="#fff"/><rect x="0" y="43" width="100" height="14" fill="#000"/></mask></defs><path d="M28 18 Q50 8 72 18 L86 24 V50 C86 72 70 86 50 92 C30 86 14 72 14 50 V24 Z" fill="#37d4a0" mask="url(#cl-slit-h)"/><rect x="18" y="47" width="10" height="6" rx="3" fill="#37d4a0"/><rect x="33" y="47" width="10" height="6" rx="3" fill="#2aa37e"/><rect x="48" y="47" width="10" height="6" rx="3" fill="#1f7a5e"/><circle cx="86" cy="50" r="5" fill="#f9ab00"/></svg>
-    cipherlane <span class="zh">密道</span>
-  </h1>
-  <p class="sub">选设备直发 · 端到端加密（AES-256-GCM）· 局域网 AirDrop</p>
+  <div class="header-top">
+    <h1>
+      <svg class="logo" viewBox="0 0 100 100" aria-hidden="true"><defs><mask id="cl-slit-h"><rect width="100" height="100" fill="#fff"/><rect x="0" y="43" width="100" height="14" fill="#000"/></mask></defs><path d="M28 18 Q50 8 72 18 L86 24 V50 C86 72 70 86 50 92 C30 86 14 72 14 50 V24 Z" fill="#37d4a0" mask="url(#cl-slit-h)"/><rect x="18" y="47" width="10" height="6" rx="3" fill="#37d4a0"/><rect x="33" y="47" width="10" height="6" rx="3" fill="#2aa37e"/><rect x="48" y="47" width="10" height="6" rx="3" fill="#1f7a5e"/><circle cx="86" cy="50" r="5" fill="#f9ab00"/></svg>
+      cipherlane <span class="zh">密道</span>
+    </h1>
+    <button id="theme-toggle" type="button" class="theme-btn" title="切换浅色/深色主题" aria-label="切换浅色或深色主题"></button>
+  </div>
+  <p class="sub">选设备直发 · 端到端加密（AES-256-GCM · 前向保密）· 局域网 AirDrop</p>
 </header>
+
+<div id="offline-banner" class="offline-banner" role="alert" hidden>⚠ 与服务器连接中断，正在重连…</div>
 
 <main>
   <!-- 首页：设备直发 / 链接发送 -->
@@ -29,11 +34,18 @@
       <div class="me-info">
         <div class="me-name-row">
           <input id="me-name" maxlength="32" spellcheck="false" title="你的设备名称（对方可见，随时可改）">
-          <span class="dim" title="点击修改名称">✎</span>
-          <button id="me-reset" class="link-btn" title="重置身份密钥（公钥指纹将变化，对方会看到"公钥已变化"警示）">↻</button>
+          <button id="me-edit" type="button" class="link-btn" title="修改设备名称" aria-label="修改设备名称">✎</button>
+          <button id="me-reset" type="button" class="link-btn" title="重置身份密钥（公钥指纹将变化，对方会看到「公钥已变化」警示）" aria-label="重置身份密钥">↻</button>
+          <span id="me-saved" class="saved-hint" hidden>已保存</span>
         </div>
-        <span id="me-ip" class="dim"></span> <span id="me-fp" class="dim fp"></span>
+        <div class="me-meta-row">
+          <span id="me-ip" class="dim"></span> <span id="me-fp" class="dim fp fp-click"></span>
+        </div>
       </div>
+      <button id="me-qr" type="button" class="btn me-qr-btn" title="显示扫码访问二维码（手机扫码即可加入并自动选中本机）" aria-label="手机扫码访问">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h1"/></svg>
+        <span class="me-qr-label">扫码访问</span>
+      </button>
     </div>
 
     <h2 class="devices-title">在线设备 <span id="devices-count" class="dim"></span>
@@ -45,17 +57,27 @@
     <p id="devices-empty" class="hint">同一局域网的设备打开本页后会出现在这里；点击选中即可直发，无需传递链接。</p>
 
     <div id="drop" class="drop">
-      <div class="drop-icon">📦</div>
-      <p>把文件拖到这里，或 <button id="pick" class="btn">选择文件</button> <button id="pick-dir" class="btn">选择文件夹</button></p>
+      <div class="drop-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </div>
+      <p>把文件或文件夹拖到这里，或 <button id="pick" type="button" class="btn">选择文件</button> <button id="pick-dir" type="button" class="btn">选择文件夹</button></p>
       <input id="file" type="file" hidden multiple>
       <input id="file-dir" type="file" webkitdirectory hidden>
     </div>
 
     <div class="text-box">
       <p class="tb-label">或发送一段文本（剪贴板内容、密码、笔记…）</p>
-      <textarea id="text" placeholder="粘贴要发送的文本（≤ 1MB）…（页面任意位置 Ctrl+V 也可以）"></textarea>
-      <button id="send-text" class="btn primary">加密发送文本</button>
+      <textarea id="text" placeholder="粘贴要发送的文本（≤ 1MB）…（页面任意位置 Ctrl+V 也可以，Ctrl+Enter 发送）"></textarea>
+      <button id="send-text" type="button" class="btn primary">加密发送文本</button>
       <p class="hint" id="mode-hint"></p>
+    </div>
+
+    <div id="history-wrap" class="history-wrap" hidden>
+      <div class="history-head">
+        <h3>本次会话记录 <span class="dim">（仅内存，关闭标签即清）</span></h3>
+        <button id="history-clear" type="button" class="link-btn">清空</button>
+      </div>
+      <div id="history-list" class="history-list"></div>
     </div>
     <p class="hint">内容在<b>你的浏览器里</b>加密后才发出，服务器只中转密文。<br>
     设备直发的密钥由 X25519 在双方浏览器内派生，全程不过网；链接模式的密钥藏在链接 <code>#</code> 后面。</p>
@@ -101,7 +123,9 @@
     <div id="recv-file-layout" hidden>
       <p id="recv-file-status" class="status">🟡 准备接收…</p>
       <div id="recv-filecard" class="filecard" hidden>
-        <div class="fc-icon">📄</div>
+        <div class="fc-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        </div>
         <div class="fc-body">
           <b id="fc-name"></b>
           <span class="dim" id="fc-size"></span>
@@ -110,14 +134,18 @@
       <div class="bar" id="fc-bar-wrap" hidden><div id="bar-recv"></div></div>
       <p class="meta" id="recv-meta"></p>
       <div class="actions" id="recv-actions" hidden>
-        <button id="start-recv" class="btn primary">接收并保存</button>
+        <button id="start-recv" type="button" class="btn primary">接收并保存</button>
+        <button id="discard-recv" type="button" class="btn danger" hidden>丢弃断点重收</button>
       </div>
       <div class="actions">
-        <button id="recv-file-back" class="btn">返回</button>
+        <button id="recv-file-back" type="button" class="btn">返回</button>
       </div>
     </div>
   </section>
 </main>
+
+<!-- 非阻塞提示条（替代原生 alert：深色风格统一，嵌入式 webview 可用） -->
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
 <!-- 应用内确认弹窗(替代原生 confirm:样式统一、破坏性操作默认焦点在取消、
      嵌入式 webview 下原生 confirm 不可用的宿主也能用) -->
@@ -126,9 +154,27 @@
     <h3 id="modal-title"></h3>
     <p id="modal-body" class="dim"></p>
     <div class="modal-actions">
-      <button id="modal-cancel" class="btn">取消</button>
-      <button id="modal-ok" class="btn danger">确定</button>
+      <button id="modal-cancel" type="button" class="btn">取消</button>
+      <button id="modal-ok" type="button" class="btn danger">确定</button>
     </div>
+  </div>
+</div>
+
+<!-- 手机扫码访问弹窗（首页局域网接入二维码，不含任何密钥） -->
+<div id="qr-modal-mask" class="modal-mask" hidden>
+  <div class="modal qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+    <div class="qr-modal-head">
+      <h3 id="qr-modal-title">手机扫码访问</h3>
+      <button id="qr-modal-close" type="button" class="link-btn qr-close" title="关闭" aria-label="关闭">✕</button>
+    </div>
+    <div id="qr-modal-code" class="qr qr-modal-code" hidden></div>
+    <p id="qr-modal-err" class="status warn qr-modal-err" hidden></p>
+    <div id="qr-modal-url-row" class="qr-url-row" hidden>
+      <code id="qr-modal-url"></code>
+      <button id="qr-modal-copy" type="button" class="btn">复制地址</button>
+    </div>
+    <p id="qr-modal-tip" class="dim qr-modal-tip"></p>
+    <p id="qr-modal-live" class="qr-modal-live dim" hidden></p>
   </div>
 </div>
 

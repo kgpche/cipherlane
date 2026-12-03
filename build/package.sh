@@ -4,7 +4,7 @@
 #   sh build/package.sh [版本号]       # 版本号默认取自 cipherlane-rs/Cargo.toml（唯一来源）
 #
 # 按宿主平台自动产出（build/dist/）：
-#   Linux   → cipherlane_<ver>_amd64.deb
+#   Linux   → cipherlane_<ver>_amd64.deb / cipherlane_<ver>_arm64.deb（按架构自动适配）
 #             musl 静态 server + tray + cli、systemd 单元、桌面入口、托盘自启
 #   macOS   → cipherlane_<ver>_macos_universal.tar.gz
 #             lipo 合并 x86_64 + arm64 的 server/cli，附 cipherlane.command 启动器
@@ -70,35 +70,57 @@ make_zip() { # $1=输出 zip；其余=要打包的文件（当前目录）
   fi
 }
 
-# ================= Linux：musl 静态二进制 + .deb =================
+# ================= Linux：musl 静态二进制 + .deb（amd64 / arm64） =================
 package_linux() {
-  [ "$ARCH" = "x86_64" ] || { echo "✗ Linux 产物目前仅支持 x86_64（当前 ${ARCH}）"; exit 1; }
+  TARGET_ARCH=${CIPHERLANE_TARGET_ARCH:-$ARCH}
+  case "$TARGET_ARCH" in
+    x86_64|amd64)
+      DEB_ARCH=amd64
+      MUSL_TARGET=x86_64-unknown-linux-musl
+      MUSL_GCC=x86_64-linux-musl-gcc
+      CC_VAR=CC_x86_64_unknown_linux_musl
+      ZIG_TARGET=x86_64-linux-musl
+      ;;
+    aarch64|arm64)
+      DEB_ARCH=arm64
+      MUSL_TARGET=aarch64-unknown-linux-musl
+      MUSL_GCC=aarch64-linux-musl-gcc
+      CC_VAR=CC_aarch64_unknown_linux_musl
+      ZIG_TARGET=aarch64-linux-musl
+      ;;
+    *)
+      echo "✗ Linux 产物目前仅支持 x86_64 / aarch64（当前 ${TARGET_ARCH}）"
+      exit 1
+      ;;
+  esac
   need cargo
   need dpkg-deb
   if command -v rustup >/dev/null 2>&1; then
-    rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
+    rustup target add "$MUSL_TARGET" >/dev/null 2>&1 || true
   fi
   # v1.0 加固起引入 rustls（ring 含 C 代码）：musl 交叉编译需要一个 musl C 编译器。
-  # 依次找：系统包的 x86_64-linux-musl-gcc → 环境变量 CC_x86_64_unknown_linux_musl →
-  # PATH 上名为 zig-musl-cc 的包装器（内容形如
-  #   exec "$HOME/tools/zig/zig" cc --target=x86_64-linux-musl "$@"）。都没有时给出明确指引
-  # （cc 的报错会深得多）。环境变量没设过时必须写成取默认值的形式：脚本开了 set -u，
-  # 直接展开未定义的变量会在给出指引之前就以 "parameter not set" 退出（本机踩过）。
-  if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 && [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
-    if command -v zig-musl-cc >/dev/null 2>&1; then
-      CC_x86_64_unknown_linux_musl=$(command -v zig-musl-cc)
-      export CC_x86_64_unknown_linux_musl
-      echo ">> musl C 编译器：$CC_x86_64_unknown_linux_musl"
+  # 依次找：系统包的 <arch>-linux-musl-gcc → 环境变量 CC_<target> → musl-gcc（本机同架构）→
+  # PATH 上名为 zig-musl-cc 的包装器。都没有时给出明确指引。
+  eval "cc_val=\${$CC_VAR:-}"
+  if ! command -v "$MUSL_GCC" >/dev/null 2>&1 && [ -z "$cc_val" ]; then
+    if [ "$TARGET_ARCH" = "$ARCH" ] && command -v musl-gcc >/dev/null 2>&1; then
+      eval "$CC_VAR=\$(command -v musl-gcc)"
+      eval "export $CC_VAR"
+      eval "echo \">> musl C 编译器：\${$CC_VAR}\""
+    elif [ "$DEB_ARCH" = "amd64" ] && command -v zig-musl-cc >/dev/null 2>&1; then
+      eval "$CC_VAR=\$(command -v zig-musl-cc)"
+      eval "export $CC_VAR"
+      eval "echo \">> musl C 编译器：\${$CC_VAR}\""
     else
       echo "✗ 缺少 musl 交叉 C 编译器（rustls 的 ring 后端需要）。任选其一："
-      echo "    sudo apt-get install -y musl-tools        # 方式一：系统包"
-      echo "    export CC_x86_64_unknown_linux_musl='zig cc -target x86_64-linux-musl'  # 方式二：已有 zig"
+      echo "    sudo apt-get install -y musl-tools        # 方式一：本机架构系统包"
+      echo "    export ${CC_VAR}='zig cc -target ${ZIG_TARGET}'  # 方式二：已有 zig"
       exit 1
     fi
   fi
-  echo ">> 构建 Linux musl 静态二进制（server / tray / cli）…"
-  cargo_build --target x86_64-unknown-linux-musl
-  REL=$TARGET_DIR/x86_64-unknown-linux-musl/release
+  echo ">> 构建 Linux musl 静态二进制（${DEB_ARCH}，server / tray / cli）…"
+  cargo_build --target "$MUSL_TARGET"
+  REL=$TARGET_DIR/$MUSL_TARGET/release
   for b in cipherlane cipherlane-tray cipherlane-cli; do
     [ -x "$REL/$b" ] || { echo "✗ 缺少产物: $REL/$b"; exit 1; }
   done
@@ -148,8 +170,15 @@ fi
 # 也不会替你重启它）。所以每次点开应用都确保它在跑——已有实例就什么都不做。
 # 托盘管的是同一个端口；没有 pgrep、或没装托盘时跳过这一步（宁可没有托盘，也不冒
 # 拉出第二个实例的风险：pgrep 不存在时它同样报"没找到"，不能当成"托盘不在"）。
+tray_running() {
+  if command -v id >/dev/null 2>&1; then
+    pgrep -u "$(id -u)" -x cipherlane-tray >/dev/null 2>&1
+  else
+    pgrep -x cipherlane-tray >/dev/null 2>&1
+  fi
+}
 if command -v pgrep >/dev/null 2>&1 && command -v cipherlane-tray >/dev/null 2>&1 \
-   && ! pgrep -x cipherlane-tray >/dev/null 2>&1; then
+   && ! tray_running; then
   mkdir -p "$LOGDIR"
   PORT="$PORT" nohup cipherlane-tray >>"$LOGDIR/app.log" 2>&1 &
 fi
@@ -206,12 +235,17 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
@@ -222,7 +256,7 @@ Package: cipherlane
 Version: $VER
 Section: net
 Priority: optional
-Architecture: amd64
+Architecture: $DEB_ARCH
 Maintainer: kgpche <341253778+kgpche@users.noreply.github.com>
 Description: cipherlane · 密道 —— 局域网端到端加密传输
  自包含 Rust 静态二进制（内嵌全部前端资源），安装即用、无运行时依赖。
@@ -278,10 +312,11 @@ exit 0
 POSTRM
   chmod 755 "$DEBROOT/DEBIAN/postrm"
 
-  rm -f "$DIST/cipherlane_${VER}_amd64.deb"
-  dpkg-deb --build --root-owner-group "$DEBROOT" "$DIST/cipherlane_${VER}_amd64.deb" >/dev/null
-  ARTIFACTS="cipherlane_${VER}_amd64.deb"
-  echo ">> 已产出: $DIST/cipherlane_${VER}_amd64.deb"
+  DEB_NAME="cipherlane_${VER}_${DEB_ARCH}.deb"
+  rm -f "$DIST/$DEB_NAME"
+  dpkg-deb --build --root-owner-group "$DEBROOT" "$DIST/$DEB_NAME" >/dev/null
+  ARTIFACTS="$DEB_NAME"
+  echo ">> 已产出: $DIST/$DEB_NAME"
 }
 
 # ================= macOS：universal2（server + cli） =================

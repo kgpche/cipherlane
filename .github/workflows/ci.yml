@@ -70,10 +70,18 @@ jobs:
             ${{ runner.os }}-cargo-cross-
       - name: Build release binaries
         run: cargo build --release --manifest-path cipherlane-rs/Cargo.toml
-      # 编译全部测试目标（--no-run）：cli / screenshots 套件与 protocol 的 g26（SIGTERM）
-      # 用到 unix 专有接口，在 Windows 为空目标/不编译属预期；重点是其余目标与 common 脚手架
-      # 不许出现平台不兼容代码
-      - name: Compile test targets
+      # 真实跑通一致性守卫与核心协议测试，不再仅做 --no-run 编译检查；
+      # macOS 默认 lo0 仅绑定 127.0.0.1（未配置 127.0.0.2+ 别名），跳过动态多回环补绑用例 g29..g31
+      - name: Consistency guard
+        run: cargo test --release --manifest-path cipherlane-rs/Cargo.toml --test consistency
+      - name: Protocol test suite (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release --manifest-path cipherlane-rs/Cargo.toml --test protocol -- --test-threads=1
+      - name: Protocol test suite (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --release --manifest-path cipherlane-rs/Cargo.toml --test protocol -- --test-threads=1 --skip g29 --skip g30 --skip g31
+      # 编译其余全部测试目标（--no-run），守住全平台零告警与零 API 不兼容
+      - name: Compile remaining test targets
         run: cargo test --release --manifest-path cipherlane-rs/Cargo.toml --no-run
 
   # 发布形态验证：musl 静态产物（deb 实际内容）、协议平价、deb 打包冒烟

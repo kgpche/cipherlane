@@ -33,8 +33,12 @@ use x25519_dalek::{PublicKey as XPub, StaticSecret};
 const CHUNK: usize = 1024 * 1024;
 const FILES_MAX: usize = 256;
 const ROOM_ID_LEN: usize = 10;
+const RESP_BODY_MAX: usize = 2 * 1024 * 1024; // 单次 HTTP 响应体上限（1 MiB 密文分片 + 开销 ≪ 2 MiB，防异常服务端 OOM）
 // 与 public/x25519.js 的 LABEL 完全一致（含结尾 NUL）
 const KDF_LABEL: &[u8] = b"cipherlane/device/v1\x00";
+const HINT_V3_LABEL: &[u8] = b"cipherlane/hint/v3\x00";
+const DEV_V3_LABEL: &[u8] = b"cipherlane/device/v3\x00";
+const HINT_V3_AAD_PREFIX: &str = "cipherlane/hint/v3|";
 const ACK_LABEL: &str = "cipherlane/ack/v1|";
 const AAD_PREFIX: &str = "cipherlane/chunk/v2|";
 
@@ -100,10 +104,12 @@ fn usage() {
     println!("用法:");
     println!("  cipherlane-cli devices                       [--server http://<局域网IP>:7777]");
     println!("  cipherlane-cli send <文件/目录...> [--to <设备IP>] [--verify <指纹hex≥8>] [--name <名称>] [--server ...]");
-    println!("  cipherlane-cli send-text <文本> [--to <设备IP>] [--verify <指纹hex≥8>] [--name <名称>] [--server ...]");
+    println!("  cipherlane-cli send-text <文本|-> [--to <设备IP>] [--verify <指纹hex≥8>] [--name <名称>] [--server ...]");
     println!("  cipherlane-cli recv '<接收链接>' [-o 输出路径]");
     println!("  cipherlane-cli listen [--yes] [-o 保存目录] [--name <名称>] [--server ...]");
     println!("  cipherlane-cli --version                                   # 版本号");
+    println!();
+    println!("提示：send-text 传入 '-' 可从标准输入读取敏感文本，避免留痕于命令行历史与进程列表。");
     println!();
     println!("设备直发：--to 指定在线设备（cipherlane-cli devices 查看），密钥 X25519 协商，无需传链接。");
     println!("  指纹 = SHA256(X25519 公钥) 前 16 字节（32 hex）；可用 --verify 核对目标指纹（≥8 位前缀）。");
@@ -130,8 +136,16 @@ fn fmt_bytes(n: u64) -> String {
     format!("{:.1} {}", v, units[i])
 }
 
-// 终端输出净化：过滤 OSC/CSI/其他转义与 C0/C1 控制字符（防终端注入）。
-fn clean(raw: &str, max: usize) -> String {
+fn is_bidi_override(u: u32) -> bool {
+    (0x202a..=0x202e).contains(&u)
+        || (0x2066..=0x2069).contains(&u)
+        || u == 0x200e
+        || u == 0x200f
+        || u == 0x061c
+}
+
+// 终端输出净化：过滤 OSC/CSI/其他转义、C0/C1 控制字符与 Unicode 双向覆盖符（防终端注入与 RTLO 伪装）。
+fn clean_impl(raw: &str, keep_whitespace: bool) -> String {
     let mut out = String::new();
     let mut it = raw.chars().peekable();
     while let Some(c) = it.next() {
@@ -170,11 +184,20 @@ fn clean(raw: &str, max: usize) -> String {
             }
             continue;
         }
-        if u < 0x20 || (0x7f..=0x9f).contains(&u) {
-            continue; // C0/C1（含 DEL、BEL）
+        if keep_whitespace && (c == '\n' || c == '\t') {
+            out.push(c);
+            continue;
+        }
+        if u < 0x20 || (0x7f..=0x9f).contains(&u) || is_bidi_override(u) {
+            continue; // C0/C1（含 DEL、BEL）与 BiDi 覆盖符
         }
         out.push(c);
     }
+    out
+}
+
+fn clean(raw: &str, max: usize) -> String {
+    let out = clean_impl(raw, false);
     if out.chars().count() > max {
         let mut t: String = out.chars().take(max).collect();
         t.push('…');
@@ -183,21 +206,29 @@ fn clean(raw: &str, max: usize) -> String {
     out
 }
 
-// 接收文件名净化（对齐 v0.x CLI 的 safeName）：取最后一段，
-// 非 [\w.\- CJK 空格] 的连续串替换为 '_'，剥掉前导点/空白。
+fn is_win_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+// 接收文件名净化：取最后一段，剔除控制字符、BiDi 覆盖符、路径分隔符与 Windows 非法字符/保留设备名；
+// 保留正常国际字符（中/日/韩/重音拉丁）与括号等合法符号。
 fn safe_name(raw: &str) -> String {
     let base = raw.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
     let mut s = String::new();
     let mut last_underscore = false;
     for ch in base.chars() {
         let u = ch as u32;
-        let ok = ch.is_ascii_alphanumeric()
-            || ch == '_'
-            || ch == '.'
-            || ch == '-'
-            || ch == ' '
-            || (0x4e00..=0x9fa5).contains(&u);
-        if ok {
+        let bad = u < 0x20
+            || (0x7f..=0x9f).contains(&u)
+            || is_bidi_override(u)
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if !bad {
             s.push(ch);
             last_underscore = false;
         } else if !last_underscore {
@@ -205,12 +236,37 @@ fn safe_name(raw: &str) -> String {
             last_underscore = true;
         }
     }
-    let s = s.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
-    if s.is_empty() {
-        "received".to_string()
-    } else {
-        s.to_string()
+    let trimmed = s
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return "received".to_string();
     }
+    let mut out: String = trimmed.chars().take(200).collect();
+    if is_win_reserved_name(&out) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+// 避免 listen 自动接收时静默覆盖已有文件：若目标路径已存在则顺延为 "name (1).ext"
+fn unique_target_path(target: &Path) -> PathBuf {
+    if fs::symlink_metadata(target).is_err() {
+        return target.to_path_buf();
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("received");
+    let ext = target.extension().and_then(|s| s.to_str());
+    for i in 1..=9999u32 {
+        let candidate = match ext {
+            Some(e) => parent.join(format!("{} ({}).{}", stem, i, e)),
+            None => parent.join(format!("{} ({})", stem, i)),
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    target.to_path_buf()
 }
 
 fn safe_join(dir: &Path, rel: &str) -> PathBuf {
@@ -296,6 +352,93 @@ fn gen_identity() -> Identity {
     Identity { seed, public }
 }
 
+fn identity_from_seed(seed: [u8; 32]) -> Identity {
+    let sk = StaticSecret::from(seed);
+    let public = XPub::from(&sk).to_bytes();
+    Identity { seed, public }
+}
+
+fn cli_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("cipherlane"));
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".config").join("cipherlane"));
+        }
+    }
+    if let Ok(appdata) = env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(PathBuf::from(appdata).join("cipherlane"));
+        }
+    }
+    None
+}
+
+// 持久化 CLI X25519 长期身份密钥（0600 权限），避免每次运行更换公钥触发对端 TOFU 红警；
+// 若目录不可写则静默回落到本次临时身份。
+fn load_or_gen_identity() -> Identity {
+    let path = env::var("CIPHERLANE_IDENTITY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cli_config_dir().map(|d| d.join("identity.key")));
+    let Some(path) = path else {
+        return gen_identity();
+    };
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(bytes) = from_b64u(raw.trim()) {
+            if bytes.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&bytes);
+                return identity_from_seed(seed);
+            }
+        }
+    }
+    let id = gen_identity();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true).open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let _ = f.write_all(b64u(&id.seed).as_bytes());
+    }
+    id
+}
+
+// 本地 TOFU 记录：首见记录，后续同一 IP 公钥变化返回 false 供提示警示
+fn tofu_check(ip: &str, pub_b64: &str) -> bool {
+    let Some(dir) = cli_config_dir() else {
+        return true;
+    };
+    let path = dir.join("known_pubs.json");
+    let mut map: serde_json::Map<String, Value> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(prev) = map.get(ip).and_then(|v| v.as_str()) {
+        return prev == pub_b64;
+    }
+    map.insert(ip.to_string(), Value::String(pub_b64.to_string()));
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true).open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let _ = f.write_all(Value::Object(map).to_string().as_bytes());
+    }
+    true
+}
+
 // RFC 7748 DH；全零共享密钥（小阶点）拒绝。
 fn dh(seed: &[u8; 32], their_pub: &[u8; 32]) -> CResult<[u8; 32]> {
     let sk = StaticSecret::from(*seed);
@@ -307,13 +450,68 @@ fn dh(seed: &[u8; 32], their_pub: &[u8; 32]) -> CResult<[u8; 32]> {
     Ok(shared)
 }
 
-// roomKey = SHA256(shared ‖ senderPub ‖ receiverPub ‖ label+room)
+// roomKey = SHA256(shared ‖ senderPub ‖ receiverPub ‖ label+room)（v1 兼容）
 fn room_key(shared: &[u8; 32], sender_pub: &[u8; 32], receiver_pub: &[u8; 32], room: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(shared);
     h.update(sender_pub);
     h.update(receiver_pub);
     h.update(KDF_LABEL);
+    h.update(room.as_bytes());
+    let out = h.finalize();
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&out);
+    k
+}
+
+fn hint_aad(room: &str) -> Vec<u8> {
+    format!("{}{}", HINT_V3_AAD_PREFIX, room).into_bytes()
+}
+
+// v3 邀请预览独立子密钥（ES + SS，与数据分片密钥域隔离）
+fn hint_key_v3(
+    shared_ss: &[u8; 32],
+    shared_es: &[u8; 32],
+    sender_pub: &[u8; 32],
+    receiver_pub: &[u8; 32],
+    sender_eph: &[u8; 32],
+    room: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(shared_ss);
+    h.update(shared_es);
+    h.update(sender_pub);
+    h.update(receiver_pub);
+    h.update(sender_eph);
+    h.update(HINT_V3_LABEL);
+    h.update(room.as_bytes());
+    let out = h.finalize();
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&out);
+    k
+}
+
+// v3 房间数据密钥（EE + SS + ES 双向临时密钥前向保密）
+#[allow(clippy::too_many_arguments)]
+fn session_key_v3(
+    shared_ee: &[u8; 32],
+    shared_ss: &[u8; 32],
+    shared_es: &[u8; 32],
+    sender_pub: &[u8; 32],
+    receiver_pub: &[u8; 32],
+    sender_eph: &[u8; 32],
+    receiver_eph: &[u8; 32],
+    room: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(shared_ee);
+    h.update(shared_ss);
+    h.update(shared_es);
+    h.update(sender_pub);
+    h.update(receiver_pub);
+    h.update(sender_eph);
+    h.update(receiver_eph);
+    h.update(DEV_V3_LABEL);
     h.update(room.as_bytes());
     let out = h.finalize();
     let mut k = [0u8; 32];
@@ -384,6 +582,7 @@ impl HttpErr {
 
 #[derive(Clone)]
 struct UrlParts {
+    tls: bool,
     host: String,
     port: u16,
     path: String,
@@ -391,28 +590,60 @@ struct UrlParts {
 }
 
 fn parse_origin(server: &str) -> CResult<UrlParts> {
-    let rest = server
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("仅支持 http:// 服务器地址: {}", server))?;
+    let (tls, rest) = if let Some(r) = server.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = server.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("仅支持 http:// 或 https:// 服务器地址: {}", server));
+    };
+    let default_port: u16 = if tls { 443 } else { 80 };
+    let scheme = if tls { "https" } else { "http" };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() {
-        return Err("服务器地址缺少主机".into());
+    if authority.is_empty() || authority.contains('@') {
+        return Err("服务器地址缺少主机或包含非法字符".into());
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
-            h.to_string(),
-            p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
-        ),
-        _ => (authority.to_string(), 80u16),
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']').ok_or_else(|| "IPv6 地址格式非法".to_string())?;
+        let h = inner[..end].to_string();
+        let tail = &inner[end + 1..];
+        let p = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .ok_or_else(|| "端口非法".to_string())?
+        };
+        (h, p)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
+            ),
+            _ => (authority.to_string(), default_port),
+        }
     };
-    Ok(UrlParts { host: host.clone(), port, path, origin: format!("http://{}:{}", host, port) })
+    let origin = if host.contains(':') {
+        if port == default_port {
+            format!("{}://[{}]", scheme, host)
+        } else {
+            format!("{}://[{}]:{}", scheme, host, port)
+        }
+    } else if port == default_port {
+        format!("{}://{}", scheme, host)
+    } else {
+        format!("{}://{}:{}", scheme, host, port)
+    };
+    Ok(UrlParts { tls, host, port, path, origin })
 }
 
 fn url(origin: &UrlParts, path_with_query: &str) -> UrlParts {
     UrlParts {
+        tls: origin.tls,
         host: origin.host.clone(),
         port: origin.port,
         path: path_with_query.to_string(),
@@ -425,14 +656,35 @@ struct Resp {
     body: Vec<u8>,
 }
 
-fn read_with_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, HttpErr> {
+// 可选自签/内网 CA（CIPHERLANE_CA_CERT=/path/to/ca.pem）合并进内置 Mozilla 根证书集
+fn cli_tls_config() -> Result<Arc<rustls::ClientConfig>, HttpErr> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(ca_path) = env::var("CIPHERLANE_CA_CERT") {
+        if !ca_path.is_empty() {
+            let pem = fs::read(&ca_path)
+                .map_err(|e| HttpErr::Conn(format!("无法读取 CIPHERLANE_CA_CERT ({}): {}", ca_path, e)))?;
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| HttpErr::Conn(format!("CIPHERLANE_CA_CERT PEM 无效: {}", e)))?;
+            for c in certs {
+                roots.add(c).map_err(|e| HttpErr::Conn(format!("添加 CA 证书失败: {}", e)))?;
+            }
+        }
+    }
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+fn read_chunk_with_deadline<S: Read>(stream: &mut S, buf: &mut [u8], deadline: Instant) -> Result<usize, HttpErr> {
     loop {
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             return Err(HttpErr::Timeout);
         }
-        let remain = deadline - now;
-        let _ = stream.set_read_timeout(Some(remain.max(Duration::from_millis(1))));
         match stream.read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
@@ -442,6 +694,133 @@ fn read_with_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant)
             Err(e) => return Err(HttpErr::Conn(e.to_string())),
         }
     }
+}
+
+fn http_exchange_on<S: Read + Write>(
+    stream: &mut S,
+    method: &str,
+    u: &UrlParts,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<Resp, HttpErr> {
+    let default_port: u16 = if u.tls { 443 } else { 80 };
+    let host_hdr = if u.host.contains(':') {
+        if u.port == default_port { format!("[{}]", u.host) } else { format!("[{}]:{}", u.host, u.port) }
+    } else if u.port == default_port {
+        u.host.clone()
+    } else {
+        format!("{}:{}", u.host, u.port)
+    };
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        method, u.path, host_hdr
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| HttpErr::Conn(e.to_string()))?;
+    if let Some(b) = body {
+        stream.write_all(b).map_err(|e| HttpErr::Conn(e.to_string()))?;
+    }
+    let _ = stream.flush();
+
+    // 读响应头
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let header_end;
+    loop {
+        if let Some(p) = find_subslice(&buf, b"\r\n\r\n") {
+            header_end = p + 4;
+            break;
+        }
+        let n = read_chunk_with_deadline(stream, &mut tmp, deadline)?;
+        if n == 0 {
+            return Err(HttpErr::Proto("连接在读响应头前关闭".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 1024 * 1024 {
+            return Err(HttpErr::Proto("响应头过大".into()));
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| HttpErr::Proto(format!("非法状态行: {}", status_line)))?;
+    let mut headers_map: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let mut body_bytes: Vec<u8> = buf[header_end..].to_vec();
+    if body_bytes.len() > RESP_BODY_MAX {
+        return Err(HttpErr::Proto("响应体超过上限".into()));
+    }
+    if headers_map
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        let decoded = loop {
+            if let Some(d) = try_decode_chunked(&body_bytes) {
+                break d;
+            }
+            let n = read_chunk_with_deadline(stream, &mut tmp, deadline)?;
+            if n == 0 {
+                return Err(HttpErr::Proto("chunked 响应被截断".into()));
+            }
+            if body_bytes.len() + n > RESP_BODY_MAX + 65536 {
+                return Err(HttpErr::Proto("chunked 响应体超过上限".into()));
+            }
+            body_bytes.extend_from_slice(&tmp[..n]);
+        };
+        if decoded.len() > RESP_BODY_MAX {
+            return Err(HttpErr::Proto("响应体超过上限".into()));
+        }
+        return Ok(Resp { status, body: decoded });
+    }
+    if let Some(cl) = headers_map.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        if cl > RESP_BODY_MAX {
+            return Err(HttpErr::Proto("响应体超过上限".into()));
+        }
+        while body_bytes.len() < cl {
+            let n = read_chunk_with_deadline(stream, &mut tmp, deadline)?;
+            if n == 0 {
+                break;
+            }
+            body_bytes.extend_from_slice(&tmp[..n]);
+            if body_bytes.len() > RESP_BODY_MAX + 8192 {
+                return Err(HttpErr::Proto("响应体超过上限".into()));
+            }
+        }
+        body_bytes.truncate(cl);
+        return Ok(Resp { status, body: body_bytes });
+    }
+    // 无长度：读到 EOF（超时视为结束，JSON 小响应已完整）
+    loop {
+        match read_chunk_with_deadline(stream, &mut tmp, deadline) {
+            Ok(0) => break,
+            Ok(n) => {
+                if body_bytes.len() + n > RESP_BODY_MAX {
+                    return Err(HttpErr::Proto("响应体超过上限".into()));
+                }
+                body_bytes.extend_from_slice(&tmp[..n]);
+            }
+            Err(HttpErr::Timeout) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Resp { status, body: body_bytes })
 }
 
 fn http_request(
@@ -470,101 +849,22 @@ fn http_request(
             Err(e) => last_err = HttpErr::Conn(e.to_string()),
         }
     }
-    let mut stream = stream.ok_or(last_err)?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(
-        deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)),
-    ));
-
-    let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
-        method, u.path, u.host, u.port
-    );
-    for (k, v) in headers {
-        req.push_str(&format!("{}: {}\r\n", k, v));
+    let mut tcp = stream.ok_or(last_err)?;
+    let _ = tcp.set_nodelay(true);
+    let remain = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    let _ = tcp.set_read_timeout(Some(remain));
+    let _ = tcp.set_write_timeout(Some(remain));
+    if u.tls {
+        let cfg = cli_tls_config()?;
+        let name = rustls::pki_types::ServerName::try_from(u.host.clone())
+            .map_err(|_| HttpErr::Conn(format!("无法将 {} 用于 TLS 服务器名校验", u.host)))?;
+        let conn = rustls::ClientConnection::new(cfg, name)
+            .map_err(|e| HttpErr::Conn(format!("TLS 初始化失败: {}", e)))?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        http_exchange_on(&mut tls, method, u, headers, body, deadline)
+    } else {
+        http_exchange_on(&mut tcp, method, u, headers, body, deadline)
     }
-    if let Some(b) = body {
-        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| HttpErr::Conn(e.to_string()))?;
-    if let Some(b) = body {
-        stream.write_all(b).map_err(|e| HttpErr::Conn(e.to_string()))?;
-    }
-    let _ = stream.flush();
-
-    // 读响应头
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 8192];
-    let header_end;
-    loop {
-        if let Some(p) = find_subslice(&buf, b"\r\n\r\n") {
-            header_end = p + 4;
-            break;
-        }
-        let n = read_with_deadline(&mut stream, &mut tmp, deadline)?;
-        if n == 0 {
-            return Err(HttpErr::Proto("连接在读响应头前关闭".into()));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 1024 * 1024 {
-            return Err(HttpErr::Proto("响应头过大".into()));
-        }
-    }
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| HttpErr::Proto(format!("非法状态行: {}", status_line)))?;
-    let mut headers_map: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let mut body_bytes: Vec<u8> = buf[header_end..].to_vec();
-    if headers_map
-        .get("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false)
-    {
-        let decoded = loop {
-            if let Some(d) = try_decode_chunked(&body_bytes) {
-                break d;
-            }
-            let n = read_with_deadline(&mut stream, &mut tmp, deadline)?;
-            if n == 0 {
-                return Err(HttpErr::Proto("chunked 响应被截断".into()));
-            }
-            body_bytes.extend_from_slice(&tmp[..n]);
-        };
-        return Ok(Resp { status, body: decoded });
-    }
-    if let Some(cl) = headers_map.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        while body_bytes.len() < cl {
-            let n = read_with_deadline(&mut stream, &mut tmp, deadline)?;
-            if n == 0 {
-                break;
-            }
-            body_bytes.extend_from_slice(&tmp[..n]);
-        }
-        body_bytes.truncate(cl);
-        return Ok(Resp { status, body: body_bytes });
-    }
-    // 无长度：读到 EOF（超时视为结束，JSON 小响应已完整）
-    loop {
-        match read_with_deadline(&mut stream, &mut tmp, deadline) {
-            Ok(0) => break,
-            Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
-            Err(HttpErr::Timeout) => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(Resp { status, body: body_bytes })
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -799,11 +1099,13 @@ struct SendArgs<'a> {
 }
 
 fn open_room(sa: &SendArgs, preview: Value, id: &Identity) -> CResult<RoomInfo> {
-    let (room, token) = create_room(sa.server)?;
     let server = sa.server;
     let mut target: Option<Value> = None;
     let key: [u8; 32];
+    let room: String;
+    let token: String;
     if let Some(to) = &sa.opts.to {
+        // 先校验目标在线与指纹，再建房，避免无效发送在服务端残留空房间
         let devices = list_devices(server)?;
         let t = devices
             .iter()
@@ -836,30 +1138,75 @@ fn open_room(sa: &SendArgs, preview: Value, id: &Identity) -> CResult<RoomInfo> 
             }
             println!("\n  ✓ 目标 {} @ {} 指纹核对通过 #{}", name, ip, fp);
         } else {
+            if !tofu_check(to, &target_pub_b64) {
+                println!("\n  ⚠ 警告：目标 {} @ {} 公钥与历史记录不一致（可能重置密钥或存在中间人调包）！", name, ip);
+            }
             println!("\n  ⚠ 目标 {} @ {} 指纹 #{}", name, ip, fp);
             println!("    请与对方当面/口头核对；下次可用 --verify <指纹前8位以上> 强制校验");
         }
 
-        let shared = dh(&id.seed, &target_pub)?;
-        key = room_key(&shared, &id.public, &target_pub, &room);
-        let hint = b64u(&seal(&key, preview.to_string().as_bytes(), None)?);
-        let body = json!({ "to": to, "pub": b64u(&id.public), "hint": hint }).to_string().into_bytes();
+        let (r_id, r_tok) = create_room(server)?;
+        room = r_id;
+        token = r_tok;
+
+        // 协议 v3：生成本次发送临时密钥对，预览走独立 hint_key_v3 + AAD；
+        // 对方 accept 返回临时公钥后再派生双向前向保密数据密钥 session_key_v3
+        let sender_eph = gen_identity();
+        let shared_ss = match dh(&id.seed, &target_pub) {
+            Ok(s) => s,
+            Err(e) => {
+                release_room(server, &room, &token);
+                return Err(e);
+            }
+        };
+        let shared_es = match dh(&sender_eph.seed, &target_pub) {
+            Ok(s) => s,
+            Err(e) => {
+                release_room(server, &room, &token);
+                return Err(e);
+            }
+        };
+        let hkey = hint_key_v3(&shared_ss, &shared_es, &id.public, &target_pub, &sender_eph.public, &room);
+        let hint = match seal(&hkey, preview.to_string().as_bytes(), Some(&hint_aad(&room))) {
+            Ok(h) => b64u(&h),
+            Err(e) => {
+                release_room(server, &room, &token);
+                return Err(e);
+            }
+        };
+        let body = json!({
+            "to": to,
+            "pub": b64u(&id.public),
+            "eph": b64u(&sender_eph.public),
+            "hint": hint
+        })
+        .to_string()
+        .into_bytes();
         let u = url(server, &format!("/api/rooms/{}/offer", room));
-        let r = http_request(
+        let r = match http_request(
             "POST",
             &u,
             &[json_ct(), ("X-Room-Token", token.clone())],
             Some(&body),
             Duration::from_secs(10),
-        )
-        .map_err(|e| e.msg())?;
-        if r.status != 200 {
-            return Err(format!("投递邀请失败 {}", r.status));
-        }
+        ) {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => {
+                release_room(server, &room, &token);
+                return Err(format!("投递邀请失败 {}", r.status));
+            }
+            Err(e) => {
+                release_room(server, &room, &token);
+                return Err(e.msg());
+            }
+        };
+        let _ = r;
         println!("\n{}  已向 {} ({}) 发出邀请，等待接受…", avatar_of(to), name, ip);
         let deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let accepted_eph: String;
         loop {
             if Instant::now() > deadline {
+                release_room(server, &room, &token);
                 return Err("对方超时未接受".into());
             }
             let st = match get_state(server, &room) {
@@ -867,15 +1214,56 @@ fn open_room(sa: &SendArgs, preview: Value, id: &Identity) -> CResult<RoomInfo> 
                 Err(_) => return Err("邀请已过期（房间被回收）".into()),
             };
             match st.get("offer").and_then(|v| v.as_str()) {
-                Some("accepted") => break,
-                Some("rejected") => return Err(format!("对方（{}）拒绝了传输", ip)),
+                Some("accepted") => {
+                    accepted_eph = match st.get("offerEph").and_then(|v| v.as_str()) {
+                        Some(s) if !s.is_empty() => s.to_string(),
+                        _ => {
+                            release_room(server, &room, &token);
+                            return Err("接收端未返回临时公钥（请升级接收端版本）".into());
+                        }
+                    };
+                    break;
+                }
+                Some("rejected") => {
+                    release_room(server, &room, &token);
+                    return Err(format!("对方（{}）拒绝了传输", ip));
+                }
                 _ => {}
             }
             thread::sleep(Duration::from_millis(1000));
         }
-        println!("  对方已接受，开始传输…\n");
+        let recv_eph_bytes = match from_b64u(&accepted_eph) {
+            Ok(b) if b.len() == 32 => b,
+            _ => {
+                release_room(server, &room, &token);
+                return Err("接收端临时公钥长度非法".into());
+            }
+        };
+        let mut recv_eph = [0u8; 32];
+        recv_eph.copy_from_slice(&recv_eph_bytes);
+        let shared_ee = match dh(&sender_eph.seed, &recv_eph) {
+            Ok(s) => s,
+            Err(e) => {
+                release_room(server, &room, &token);
+                return Err(e);
+            }
+        };
+        key = session_key_v3(
+            &shared_ee,
+            &shared_ss,
+            &shared_es,
+            &id.public,
+            &target_pub,
+            &sender_eph.public,
+            &recv_eph,
+            &room,
+        );
+        println!("  对方已接受（前向保密已协商），开始传输…\n");
         target = Some(t);
     } else {
+        let (r_id, r_tok) = create_room(server)?;
+        room = r_id;
+        token = r_tok;
         let k = random_bytes(32);
         let mut kk = [0u8; 32];
         kk.copy_from_slice(&k);
@@ -891,8 +1279,8 @@ fn open_room(sa: &SendArgs, preview: Value, id: &Identity) -> CResult<RoomInfo> 
 }
 
 fn print_qr(link: &str) {
-    // 与 Node 版一致：链接过长（>106B，等价 QR v1-5 容量）时跳过二维码
-    if link.len() > 106 {
+    // 覆盖 QR v1-10 容量（271B，涵盖自定义域名与 IPv6 接收链接）
+    if link.len() > 271 {
         return;
     }
     let qr = match qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Low) {
@@ -1006,7 +1394,7 @@ fn read_file_chunk(fh: &mut File, index: u64, size: u64) -> CResult<Vec<u8>> {
 }
 
 fn do_send_file(sa: &SendArgs, path: &Path) -> CResult<()> {
-    let id = gen_identity();
+    let id = load_or_gen_identity();
     if sa.opts.to.is_some() {
         let name = sa.opts.name.clone().unwrap_or_else(hostname);
         let _ = heartbeat(sa.server, &name, &id, &None)?;
@@ -1021,45 +1409,60 @@ fn do_send_file(sa: &SendArgs, path: &Path) -> CResult<()> {
     let count = 1 + data_chunks;
     let preview = json!({ "kind": "file", "name": file_name, "size": size });
     let info = open_room(sa, preview, &id)?;
-    let meta = json!({ "v": 2, "type": "file", "name": file_name, "mime": Value::Null, "size": size, "count": count });
-    let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
-    post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
-    for i in 1..count {
-        let pt = read_file_chunk(&mut fh, i - 1, size)?;
-        let sealed = seal(&info.key, &pt, Some(&chunk_aad(&info.room, i)))?;
-        post_chunk(sa.server, &info.room, &info.token, i, &sealed)?;
-        let done = std::cmp::min(i * CHUNK as u64, size);
-        print!("\r  已发送 {} / {}", fmt_bytes(done), fmt_bytes(size));
-        let _ = io::stdout().flush();
+    let send_res = (|| -> CResult<()> {
+        let meta = json!({ "v": 2, "type": "file", "name": file_name, "mime": Value::Null, "size": size, "count": count });
+        let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
+        post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
+        for i in 1..count {
+            let pt = read_file_chunk(&mut fh, i - 1, size)?;
+            let sealed = seal(&info.key, &pt, Some(&chunk_aad(&info.room, i)))?;
+            post_chunk(sa.server, &info.room, &info.token, i, &sealed)?;
+            let done = std::cmp::min(i * CHUNK as u64, size);
+            print!("\r  已发送 {} / {}", fmt_bytes(done), fmt_bytes(size));
+            let _ = io::stdout().flush();
+        }
+        if count == 1 {
+            print!("\r  已发送 {} / {}", fmt_bytes(size), fmt_bytes(size));
+            let _ = io::stdout().flush();
+        }
+        post_done(sa.server, &info.room, &info.token)
+    })();
+    if let Err(e) = send_res {
+        release_room(sa.server, &info.room, &info.token);
+        return Err(e);
     }
-    if count == 1 {
-        print!("\r  已发送 {} / {}", fmt_bytes(size), fmt_bytes(size));
-        let _ = io::stdout().flush();
-    }
-    post_done(sa.server, &info.room, &info.token)?;
     await_ack(sa.server, &info.room, &info.token, &info.key, &info.target);
     Ok(())
 }
 
 fn do_send_text(sa: &SendArgs, text: &str) -> CResult<()> {
-    let id = gen_identity();
+    let pt = text.as_bytes().to_vec();
+    if pt.len() > CHUNK {
+        return Err(format!("文本超过 1MB 上限（当前 {}）", fmt_bytes(pt.len() as u64)));
+    }
+    let id = load_or_gen_identity();
     if sa.opts.to.is_some() {
         let name = sa.opts.name.clone().unwrap_or_else(hostname);
         let _ = heartbeat(sa.server, &name, &id, &None)?;
     }
-    let pt = text.as_bytes().to_vec();
     let size = pt.len() as u64;
     let count = 2u64; // meta + 1 片
     let preview = json!({ "kind": "text", "name": Value::Null, "size": size });
     let info = open_room(sa, preview, &id)?;
-    let meta = json!({ "v": 2, "type": "text", "name": Value::Null, "mime": Value::Null, "size": size, "count": count });
-    let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
-    post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
-    let sealed1 = seal(&info.key, &pt, Some(&chunk_aad(&info.room, 1)))?;
-    post_chunk(sa.server, &info.room, &info.token, 1, &sealed1)?;
-    print!("\r  已发送 {} / {}", fmt_bytes(size), fmt_bytes(size));
-    let _ = io::stdout().flush();
-    post_done(sa.server, &info.room, &info.token)?;
+    let send_res = (|| -> CResult<()> {
+        let meta = json!({ "v": 2, "type": "text", "name": Value::Null, "mime": Value::Null, "size": size, "count": count });
+        let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
+        post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
+        let sealed1 = seal(&info.key, &pt, Some(&chunk_aad(&info.room, 1)))?;
+        post_chunk(sa.server, &info.room, &info.token, 1, &sealed1)?;
+        print!("\r  已发送 {} / {}", fmt_bytes(size), fmt_bytes(size));
+        let _ = io::stdout().flush();
+        post_done(sa.server, &info.room, &info.token)
+    })();
+    if let Err(e) = send_res {
+        release_room(sa.server, &info.room, &info.token);
+        return Err(e);
+    }
     await_ack(sa.server, &info.room, &info.token, &info.key, &info.target);
     Ok(())
 }
@@ -1106,7 +1509,11 @@ fn walk_dir(dir: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> CResult<()> {
         }
         let p = ent.path();
         let rel = if prefix.is_empty() { name.clone() } else { format!("{}/{}", prefix, name) };
-        let md = fs::metadata(&p).map_err(|e| e.to_string())?;
+        // 使用 symlink_metadata 不跟随符号链接：防止软链环死循环或意外发送目录外敏感文件
+        let md = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if md.file_type().is_symlink() {
+            continue;
+        }
         if md.is_dir() {
             walk_dir(&p, &rel, out)?;
         } else if md.is_file() {
@@ -1125,7 +1532,7 @@ fn data_chunk_count(size: u64) -> u64 {
 }
 
 fn do_send_batch(sa: &SendArgs, paths: &[String]) -> CResult<()> {
-    let id = gen_identity();
+    let id = load_or_gen_identity();
     if sa.opts.to.is_some() {
         let name = sa.opts.name.clone().unwrap_or_else(hostname);
         let _ = heartbeat(sa.server, &name, &id, &None)?;
@@ -1140,34 +1547,40 @@ fn do_send_batch(sa: &SendArgs, paths: &[String]) -> CResult<()> {
     let info = open_room(sa, preview, &id)?;
     let data_total: u64 = files.iter().map(|f| data_chunk_count(f.size)).sum();
     let count = 1 + data_total;
-    let meta = json!({ "v": 2, "type": "batch", "files": manifest, "count": count, "size": total });
-    let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
-    post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
-    let mut sent: u64 = 0;
-    let mut seq: u64 = 1;
-    for (fi, f) in files.iter().enumerate() {
-        let n = data_chunk_count(f.size);
-        if n > 0 {
-            let mut fh = File::open(&f.abs).map_err(|e| format!("打开失败 {}: {}", f.abs.display(), e))?;
-            for i in 0..n {
-                let pt = read_file_chunk(&mut fh, i, f.size)?;
-                let sealed = seal(&info.key, &pt, Some(&chunk_aad(&info.room, seq)))?;
-                post_chunk(sa.server, &info.room, &info.token, seq, &sealed)?;
-                seq += 1;
-                sent += pt.len() as u64;
-                print!(
-                    "\r  [{}/{}] {} 已发送 {} / {}",
-                    fi + 1,
-                    files.len(),
-                    clean(&f.rel, 28),
-                    fmt_bytes(sent),
-                    fmt_bytes(total)
-                );
-                let _ = io::stdout().flush();
+    let send_res = (|| -> CResult<()> {
+        let meta = json!({ "v": 2, "type": "batch", "files": manifest, "count": count, "size": total });
+        let sealed = seal(&info.key, meta.to_string().as_bytes(), Some(&chunk_aad(&info.room, 0)))?;
+        post_chunk(sa.server, &info.room, &info.token, 0, &sealed)?;
+        let mut sent: u64 = 0;
+        let mut seq: u64 = 1;
+        for (fi, f) in files.iter().enumerate() {
+            let n = data_chunk_count(f.size);
+            if n > 0 {
+                let mut fh = File::open(&f.abs).map_err(|e| format!("打开失败 {}: {}", f.abs.display(), e))?;
+                for i in 0..n {
+                    let pt = read_file_chunk(&mut fh, i, f.size)?;
+                    let sealed = seal(&info.key, &pt, Some(&chunk_aad(&info.room, seq)))?;
+                    post_chunk(sa.server, &info.room, &info.token, seq, &sealed)?;
+                    seq += 1;
+                    sent += pt.len() as u64;
+                    print!(
+                        "\r  [{}/{}] {} 已发送 {} / {}",
+                        fi + 1,
+                        files.len(),
+                        clean(&f.rel, 28),
+                        fmt_bytes(sent),
+                        fmt_bytes(total)
+                    );
+                    let _ = io::stdout().flush();
+                }
             }
         }
+        post_done(sa.server, &info.room, &info.token)
+    })();
+    if let Err(e) = send_res {
+        release_room(sa.server, &info.room, &info.token);
+        return Err(e);
     }
-    post_done(sa.server, &info.room, &info.token)?;
     println!("\n  共 {} 个文件（{}）已全部发出", files.len(), fmt_bytes(total));
     await_ack(sa.server, &info.room, &info.token, &info.key, &info.target);
     Ok(())
@@ -1221,6 +1634,12 @@ fn receive_to_file(
     let size = meta_u64(meta, "size");
     let count = meta_u64(meta, "count");
     let part = PathBuf::from(format!("{}.part", target.display()));
+    // 防符号链接覆盖攻击：目标或 .part 指向符号链接时直接拒绝
+    if fs::symlink_metadata(&part).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+        || fs::symlink_metadata(target).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+    {
+        return Err(format!("拒绝写入符号链接目标: {}", target.display()));
+    }
     let mut fh = if start_from > 1 {
         OpenOptions::new().create(true).append(true).open(&part)
     } else {
@@ -1408,6 +1827,7 @@ fn do_recv(origin: &UrlParts, room: &str, key: &[u8; 32], opts: &Opts) -> CResul
 fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, offer: &Value) -> CResult<()> {
     let room = offer.get("room").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let pub_b64 = offer.get("pub").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let eph_b64 = offer.get("eph").and_then(|v| v.as_str()).map(String::from);
     let hint_b64 = offer.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let oid = offer.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let from = offer.get("from").cloned().unwrap_or(Value::Null);
@@ -1420,12 +1840,33 @@ fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, off
     let mut their = [0u8; 32];
     their.copy_from_slice(&their_bytes);
     let fp = fp_hex(&their);
-    let shared = dh(&id.seed, &their)?;
-    let key = room_key(&shared, &their, &id.public, &room);
+    let shared_ss = dh(&id.seed, &their)?;
     let hint = from_b64u(&hint_b64)?;
-    let preview: Value = match unseal(&key, &hint, None).and_then(|pt| {
-        serde_json::from_slice(&pt).map_err(|_| "预览 JSON 非法".to_string())
-    }) {
+
+    // 协议 v3（带 eph）：独立 hint_key_v3 + AAD；无 eph 时兼容旧发送端 v1
+    let v3_ctx: Option<([u8; 32], [u8; 32])> = if let Some(ref eb) = eph_b64 {
+        let eb_bytes = from_b64u(eb)?;
+        if eb_bytes.len() != 32 {
+            return Err("邀请临时公钥长度非法".into());
+        }
+        let mut sender_eph = [0u8; 32];
+        sender_eph.copy_from_slice(&eb_bytes);
+        let shared_es = dh(&id.seed, &sender_eph)?;
+        Some((sender_eph, shared_es))
+    } else {
+        None
+    };
+
+    let preview_res: CResult<Value> = if let Some((sender_eph, shared_es)) = &v3_ctx {
+        let hkey = hint_key_v3(&shared_ss, shared_es, &their, &id.public, sender_eph, &room);
+        unseal(&hkey, &hint, Some(&hint_aad(&room)))
+            .and_then(|pt| serde_json::from_slice(&pt).map_err(|_| "预览 JSON 非法".to_string()))
+    } else {
+        let legacy_key = room_key(&shared_ss, &their, &id.public, &room);
+        unseal(&legacy_key, &hint, None)
+            .and_then(|pt| serde_json::from_slice(&pt).map_err(|_| "预览 JSON 非法".to_string()))
+    };
+    let preview: Value = match preview_res {
         Ok(v) => v,
         Err(_) => {
             println!("\n  ⚠ 来自 {} 的邀请预览解密失败（可能被篡改），已拒绝", from_ip);
@@ -1448,9 +1889,12 @@ fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, off
             fmt_bytes(psize)
         ),
     };
+    if !tofu_check(&from_ip, &pub_b64) {
+        println!("\n  ⚠ 警告：发送方 {} 公钥与此前记录不一致（可能重置密钥或存在中间人调包）！", from_ip);
+    }
     println!("\n{}  {} @ {} 想发给你：{}", avatar_of(&from_ip), from_name, from_ip, desc);
     println!("  发送方公钥指纹 #{}", fp);
-    println!("  （请与发送方当面/口头核对；不会自动比对）");
+    println!("  （请与发送方当面/口头核对；若公钥变化请谨慎确认）");
 
     if !opts.yes {
         use std::io::IsTerminal;
@@ -1471,11 +1915,31 @@ fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, off
             return Ok(());
         }
     }
+    let (key, accept_headers, accept_body): ([u8; 32], Vec<(&str, String)>, Option<Vec<u8>>) =
+        if let Some((sender_eph, shared_es)) = v3_ctx {
+            let recv_eph = gen_identity();
+            let shared_ee = dh(&recv_eph.seed, &sender_eph)?;
+            let k = session_key_v3(
+                &shared_ee,
+                &shared_ss,
+                &shared_es,
+                &their,
+                &id.public,
+                &sender_eph,
+                &recv_eph.public,
+                &room,
+            );
+            let body = json!({ "eph": b64u(&recv_eph.public) }).to_string().into_bytes();
+            (k, vec![json_ct(), ("X-Device-Secret", secret.to_string())], Some(body))
+        } else {
+            let k = room_key(&shared_ss, &their, &id.public, &room);
+            (k, vec![("X-Device-Secret", secret.to_string())], None)
+        };
     let r = http_request(
         "POST",
         &url(server, &format!("/api/offers/{}/accept", oid)),
-        &[("X-Device-Secret", secret.to_string())],
-        None,
+        &accept_headers,
+        accept_body.as_deref(),
         Duration::from_secs(10),
     )
     .map_err(|e| e.msg())?;
@@ -1507,9 +1971,19 @@ fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, off
             return Err(format!("完整性校验失败：文本长度 {} ≠ {}", pt.len(), size));
         }
         println!("  ──────── 文本开始 ────────");
-        io::stdout().write_all(&pt).map_err(|e| e.to_string())?;
-        if !pt.ends_with(b"\n") {
-            println!();
+        use std::io::IsTerminal;
+        if io::stdout().is_terminal() {
+            // 交互终端输出必须剥离 OSC/CSI 控制序列（防 --yes 模式下终端转义注入），保留换行与制表符
+            let safe = clean_impl(&String::from_utf8_lossy(&pt), true);
+            io::stdout().write_all(safe.as_bytes()).map_err(|e| e.to_string())?;
+            if !safe.ends_with('\n') {
+                println!();
+            }
+        } else {
+            io::stdout().write_all(&pt).map_err(|e| e.to_string())?;
+            if !pt.ends_with(b"\n") {
+                println!();
+            }
         }
         let _ = io::stdout().flush();
         println!("  ──────── 文本结束 ────────");
@@ -1517,14 +1991,16 @@ fn accept_offer(server: &UrlParts, secret: &str, id: &Identity, opts: &Opts, off
         return Ok(());
     }
 
-    let target = PathBuf::from(opts.out.clone().unwrap_or_else(|| ".".into()))
+    let base_target = PathBuf::from(opts.out.clone().unwrap_or_else(|| ".".into()))
         .join(safe_name(meta_str(&meta, "name").unwrap_or("received")));
+    // listen 模式避免静默覆盖已有同名文件
+    let target = unique_target_path(&base_target);
     let mut progress = Progress::new(server, &room);
     receive_to_file(server, &room, &key, use_aad, false, &meta, &target, 1, 1, 0, &mut progress)?;
     post_ack(server, &room, &key);
     println!(
         "\n  ✅ 已解密保存到 {}（{}）\n",
-        safe_name(meta_str(&meta, "name").unwrap_or("received")),
+        target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "received".into()),
         fmt_bytes(size)
     );
     Ok(())
@@ -1541,7 +2017,7 @@ fn reject_offer(server: &UrlParts, secret: &str, oid: &str) {
 }
 
 fn do_listen(sa: &SendArgs) -> CResult<()> {
-    let id = gen_identity();
+    let id = load_or_gen_identity();
     let name = sa.opts.name.clone().unwrap_or_else(hostname);
     let presence0 = heartbeat(sa.server, &name, &id, &None)?;
     let presence: Arc<Mutex<Presence>> = Arc::new(Mutex::new(Some(presence0.clone())));
@@ -1689,12 +2165,27 @@ fn main() {
             }
         }
         Some("send-text") => {
-            if opts.pos.get(1).is_none() {
+            let Some(arg) = opts.pos.get(1) else {
                 usage();
                 process::exit(1);
-            }
-            let text = opts.pos.get(1).cloned().unwrap_or_default();
-            do_send_text(&sa, &text)
+            };
+            let text_res: CResult<String> = if arg == "-" {
+                let mut buf = Vec::new();
+                io::stdin()
+                    .take((CHUNK + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("读取标准输入失败: {}", e))
+                    .and_then(|_| {
+                        if buf.len() > CHUNK {
+                            Err("标准输入文本超过 1MB 上限".to_string())
+                        } else {
+                            String::from_utf8(buf).map_err(|_| "标准输入不是有效 UTF-8 文本".to_string())
+                        }
+                    })
+            } else {
+                Ok(arg.clone())
+            };
+            text_res.and_then(|text| do_send_text(&sa, &text))
         }
         Some("recv") => match opts.pos.get(1) {
             Some(link) => match parse_link(link) {
