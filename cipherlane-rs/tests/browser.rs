@@ -1275,6 +1275,7 @@ fn t16_tofu_retrust_closes_the_loop() {
     // 幽灵设备不可达会让直发走失败分支（t05 语义），先打桩防 alert 阻塞主线程
     cdp.eval(&a, "window.alert = () => {}");
 
+    cdp.wait_for(&a, "!devicesInFlight", 5000, "初始设备刷新完成");
     // ---- a) 直发确认后重信 ----
     cdp.eval(
         &a,
@@ -2208,11 +2209,11 @@ fn t23_p2_fs_zip_theme_history() {
         25000,
         "B 收到 v3 邀请并解密 hint 预览",
     );
-    // 验证 B 收到的邀请确实带有 eph（协议 v3），且预览正确显示文本
+    // 验证 B 收到的邀请确实带有 eph（协议 v3），且预览正确显示文本；记下该邀请用于后续防复活回归验证
     let offer_v3_ok = eval_bool(
         &mut cdp,
         &b,
-        "(() => { const o = [...incomingOffers.values()][0]; return !!(o && o.eph && o._v3); })()",
+        "(() => { const o = [...incomingOffers.values()][0]; window.__acceptedOffer = o; return !!(o && o.eph && o._v3); })()",
     );
     assert!(offer_v3_ok, "设备直发邀请应携带发送方临时公钥 eph 并进入 v3 状态");
 
@@ -2225,6 +2226,22 @@ fn t23_p2_fs_zip_theme_history() {
         25000,
         "A 收到凭证校验通过 ack",
     );
+    // 回归：模拟在途 GET /api/offers 旧快照在 accept 之后到达，然后接收端点击「返回」回首页——
+    // 已接受的邀请绝不可被复活，首页 #incoming-wrap 必须保持隐藏且卡片数为 0
+    cdp.eval(&b, "reconcileOffers([window.__acceptedOffer])");
+    cdp.eval(&b, "document.querySelector('#recv-text-back').click()");
+    cdp.wait_for(&b, "!document.querySelector('#view-landing').hidden", 10000, "B 返回首页");
+    let recv_back_clean = cdp.eval(
+        &b,
+        r#"({
+  wrapHidden: document.querySelector('#incoming-wrap').hidden,
+  mapSize: incomingOffers.size,
+  domCards: document.querySelectorAll('#incoming .offer').length,
+})"#,
+    );
+    assert_eq!(recv_back_clean["wrapHidden"].as_bool(), Some(true), "接收完返回首页 #incoming-wrap 必须隐藏: {recv_back_clean}");
+    assert_eq!(recv_back_clean["mapSize"].as_u64(), Some(0), "已接受邀请不可被在途轮询复活进 incomingOffers: {recv_back_clean}");
+    assert_eq!(recv_back_clean["domCards"].as_u64(), Some(0), "首页不应残留已接收的邀请卡片: {recv_back_clean}");
 
     // (c) 会话历史：A 和 B 的纯内存会话记录都应记录本次传输，点击清空后隐藏
     cdp.eval(&a, "document.querySelector('#cancel-send').click()");

@@ -1008,6 +1008,13 @@ function updateModeHint() {
 
 // ---------- 收到的邀请 ----------
 const incomingOffers = new Map() // id → offer
+// 本地已处理（已接受 / 已拒绝）的邀请墓碑集：防止在途的 GET /api/offers 旧快照把刚点过的邀请复活回首页
+const handledOffers = new Set()
+function markOfferHandled(id) {
+  if (!id) return
+  handledOffers.add(id)
+  if (handledOffers.size > 200) handledOffers.delete(handledOffers.values().next().value)
+}
 
 function renderIncoming() {
   const wrap = $('#incoming-wrap')
@@ -1095,7 +1102,9 @@ async function previewOffer(o, card) {
 }
 
 async function rejectOffer(o) {
+  markOfferHandled(o.id)
   incomingOffers.delete(o.id)
+  if (incomingOffers.size === 0) notifyNewOffer.stop()
   renderIncoming()
   api(`/api/offers/${o.id}/reject`, { method: 'POST', headers: { 'X-Device-Secret': my.secret } }).catch(() => {})
 }
@@ -1112,8 +1121,10 @@ async function acceptOffer(o) {
     })
     if (!go) return
   }
-  // 先锁定邀请，避免双击重复接受
+  // 先记入已处理墓碑并移除卡片：避免双击重复接受，也杜绝在途 GET /api/offers 旧快照把该邀请复活回首页
+  markOfferHandled(o.id)
   incomingOffers.delete(o.id)
+  if (incomingOffers.size === 0) notifyNewOffer.stop()
   renderIncoming()
   let roomKey = o._key
   let acceptOpts = { method: 'POST', headers: { 'X-Device-Secret': my.secret } }
@@ -1134,6 +1145,8 @@ async function acceptOffer(o) {
   try {
     await api(`/api/offers/${o.id}/accept`, acceptOpts)
   } catch (e) {
+    // 非 410（例如瞬时网络失败）时解除墓碑，允许后续轮询重新拉回重试
+    if (!String(e && e.message || '').includes('410')) handledOffers.delete(o.id)
     uiToast('接受失败：' + e.message, 'err')
     return
   }
@@ -1144,10 +1157,11 @@ async function acceptOffer(o) {
   receiveInto(o.room, roomKey, from)
 }
 
-// 邀请对账：以服务端返回的完整列表为准，删除本端已不存在（过期/被拒/已接受）的条目。
+// 邀请对账：以服务端返回的完整列表为准，删除本端已不存在（过期/被拒/已接受）的条目；
+// 同时过滤本端已处理（handledOffers）的条目，防止在途轮询旧快照复活已接受/已拒绝的邀请。
 // 返回是否有变化（pollOffers 据此重渲染；也被浏览器回归测试直接调用）。
 function reconcileOffers(list) {
-  const valid = (Array.isArray(list) ? list : []).filter((o) => o && o.id)
+  const valid = (Array.isArray(list) ? list : []).filter((o) => o && o.id && !handledOffers.has(o.id))
   const alive = new Set(valid.map((o) => o.id))
   let changed = false
   for (const id of [...incomingOffers.keys()]) {
@@ -1170,13 +1184,17 @@ function reconcileOffers(list) {
 async function pollOffers() {
   for (;;) {
     if (!my.secret) { await sleep(1000); continue }
+    const t0 = Date.now()
     try {
-      // 长轮询：服务端 25s 到期返回空列表；超时给 35s 余量，避免连接无限挂起
+      // 长轮询：无待处理邀请时服务端阻塞至多 25s（新邀请即时唤醒）；有待处理邀请时服务端会立即返回，
+      // 按耗时节流到 ≥1s 间隔，避免待确认期间高频空转刷爆 /api/offers 并与 accept/reject 竞态
       const r = await fetchT('/api/offers', { headers: { 'X-Device-Secret': my.secret } }, 35_000)
       if (r.status === 401) { my.secret = null; await heartbeat(); continue }
       if (!r.ok) { await sleep(2000); continue }
       const j = await r.json()
       reconcileOffers(j.offers || [])
+      const elapsed = Date.now() - t0
+      if (elapsed < 1000) await sleep(1000 - elapsed)
     } catch { await sleep(2000) }
   }
 }
