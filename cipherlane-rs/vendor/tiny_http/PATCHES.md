@@ -68,6 +68,11 @@ Rust 化后缺失，构成局域网内单主机即可打瘫服务的 slowloris �
 
 - 复用主 crate 已引入的 `rustls 0.23`（`ring` + `rustls::pki_types::pem::PemObject`），移除对旧版 `rustls 0.20` 与 `rustls-pemfile` 的依赖，零额外依赖解锁可选局域网 HTTPS。
 
+### 6. `src/connection.rs` + `src/ssl/rustls.rs` + `src/util/refined_tcp_stream.rs` + `src/client.rs` + `src/request.rs` —— 跨平台长轮询断连探活句柄
+
+- `Request::peer_tcp(&self) -> Option<Arc<TcpStream>>` 暴露底层 TCP 套接字克隆句柄，供长轮询在 Linux / macOS / Windows 上统一执行非阻塞 `MSG_PEEK` 断连检测，替代仅 Linux 可用的 `/proc/net/tcp` 扫描。
+- `RefinedTcpStream::drop` 不再提前调用 `shutdown(Shutdown::Read)`，避免 `Connection: close` 请求在读完请求头后把接收面置为 `SHUT_RD` 导致长轮询期间 `MSG_PEEK` 误报 EOF（写端仍按原样 `shutdown(Shutdown::Write)`）。
+
 ## 未改动
 
 - 协议解析、请求/响应语义、keep-alive、100-continue、SSL 特性全部保持上游原样。

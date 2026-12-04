@@ -104,6 +104,15 @@ impl Connection {
         }
     }
 
+    /// [cipherlane patch] Clones the underlying TCP socket for non-blocking peer-alive probing.
+    pub(crate) fn try_clone_tcp(&self) -> Option<TcpStream> {
+        match self {
+            Self::Tcp(s) => s.try_clone().ok(),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+
     /// [cipherlane patch] Sets read/write timeouts (TCP only; Unix sockets ignore).
     pub(crate) fn set_timeouts(
         &self,

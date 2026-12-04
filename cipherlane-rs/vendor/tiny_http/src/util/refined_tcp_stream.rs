@@ -118,6 +118,15 @@ impl RefinedTcpStream {
         self.stream.secure()
     }
 
+    /// [cipherlane patch] Clones the underlying TCP stream (if TCP) for peer-disconnect probing.
+    pub(crate) fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        match &self.stream {
+            Stream::Http(c) => c.try_clone_tcp(),
+            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+            Stream::Https(s) => s.try_clone_tcp(),
+        }
+    }
+
     pub(crate) fn peer_addr(&mut self) -> IoResult<Option<SocketAddr>> {
         self.stream.peer_addr()
     }
@@ -125,9 +134,11 @@ impl RefinedTcpStream {
 
 impl Drop for RefinedTcpStream {
     fn drop(&mut self) {
-        if self.close_read {
-            self.stream.shutdown(Shutdown::Read).ok();
-        }
+        // [cipherlane patch] 不在读端提前调用 shutdown(Shutdown::Read)：
+        // 对 Connection: close 的长轮询请求，ClientConnection 读完请求头就会释放读端，
+        // 若此时 SHUT_RD，后续在 Request 挂起期间用 MSG_PEEK 探活会立即误判为 EOF。
+        // 写端响应结束后仍执行 shutdown(Shutdown::Write)，所有克隆句柄释放时套接字正常关闭。
+        let _ = self.close_read;
 
         if self.close_write {
             self.stream.shutdown(Shutdown::Write).ok();

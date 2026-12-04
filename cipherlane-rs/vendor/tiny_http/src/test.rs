@@ -71,6 +71,7 @@ impl From<TestRequest> for Request {
             mock.http_version,
             mock.headers,
             Some(mock.remote_addr),
+            None,
             mock.body.as_bytes(),
             std::io::sink(),
         )

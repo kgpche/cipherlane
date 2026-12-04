@@ -30,6 +30,13 @@ impl RustlsStream {
             .sock
             .shutdown(how)
     }
+
+    pub(crate) fn try_clone_tcp(&self) -> Option<std::net::TcpStream> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|g| g.sock.try_clone_tcp())
+    }
 }
 
 impl Clone for RustlsStream {

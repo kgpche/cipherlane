@@ -2,8 +2,9 @@ use std::io::Error as IoError;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use std::sync::mpsc::Sender;
 
@@ -55,6 +56,9 @@ pub struct Request {
     response_writer: Option<Box<dyn Write + Send + 'static>>,
 
     remote_addr: Option<SocketAddr>,
+
+    // [cipherlane patch] Cloned underlying TCP socket for non-blocking peer-alive probing
+    peer_tcp: Option<Arc<TcpStream>>,
 
     // true if HTTPS, false if HTTP
     secure: bool,
@@ -133,6 +137,7 @@ pub fn new_request<R, W>(
     version: HTTPVersion,
     headers: Vec<Header>,
     remote_addr: Option<SocketAddr>,
+    peer_tcp: Option<Arc<TcpStream>>,
     mut source_data: R,
     writer: W,
 ) -> Result<Request, RequestCreationError>
@@ -230,6 +235,7 @@ where
         data_reader: Some(reader),
         response_writer: Some(Box::new(writer) as Box<dyn Write + Send + 'static>),
         remote_addr,
+        peer_tcp,
         secure,
         method,
         path,
@@ -246,6 +252,13 @@ impl Request {
     #[inline]
     pub fn secure(&self) -> bool {
         self.secure
+    }
+
+    /// [cipherlane patch] Returns a cloned handle to the underlying TCP socket (if any)
+    /// for cross-platform non-blocking peer-disconnect probing during long-polls.
+    #[inline]
+    pub fn peer_tcp(&self) -> Option<Arc<TcpStream>> {
+        self.peer_tcp.clone()
     }
 
     /// Returns the method requested by the client (eg. `GET`, `POST`, etc.).

@@ -30,11 +30,9 @@ const GLOBAL_BYTES_MAX: usize = 256 * 1024 * 1024;
 const ROOM_IDLE_MS: u128 = 15 * 60 * 1000;
 const ACK_IDLE_MS: u128 = 2 * 60 * 1000;
 const LONGPOLL: Duration = Duration::from_secs(25);
-// 长轮询挂起期间的断连检测周期（每次检测整读一遍 /proc/net/tcp，见 conn_alive）。
-// 内核按全机 socket 数生成这张表，台式机上实测一次约 3.6ms；而每个打开的页面常驻一条
-// 邀请长轮询：100ms 周期下每条挂起连接约占 3.6% 单核（5 台设备常驻约 18%），二十几条
-// 就吃满一核。放宽到 1s 后降到约 0.36%；代价是客户端断开后 worker 线程与 per-IP
-// 长轮询配额最多多占 1s 才释放（新数据的到达仍由 Condvar 即时唤醒，不受此周期影响）。
+// 长轮询挂起期间的断连检测周期（通过底层 TCP 套接字非阻塞 MSG_PEEK 探活，跨 Linux/macOS/Windows）。
+// 仅 1 次轻量级内核态 peek，客户端断开后至多 1s 即可释放 worker 线程与 per-IP 长轮询配额
+//（新数据的到达仍由 Condvar 即时唤醒，不受此周期影响）。
 const ALIVE_SLICE: Duration = Duration::from_secs(1);
 const LONGPOLL_PER_IP: i32 = 8;
 const DEVICE_TTL_MS: u128 = 20 * 1000;
@@ -60,7 +58,6 @@ const ROOM_ID_LEN: usize = 10;
 
 const B62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(7777);
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
@@ -582,49 +579,92 @@ fn update_scheme(url: &str) -> Option<String> {
 }
 
 // ---------- 连接活性检测（Linux）----------
-// 同步模型无法感知客户端断连；轮询 /proc/net/tcp，客户端 abort 后连接
-// 进入 CLOSE_WAIT/消失即视为断开，等价 Node 的 res.on('close') 释放语义。
-fn hex_le(ip: &std::net::IpAddr) -> String {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            format!("{:02X}{:02X}{:02X}{:02X}", o[3], o[2], o[1], o[0])
-        }
-        std::net::IpAddr::V6(v6) => {
-            // /proc/net/tcp6：每个 32 位字按小端十六进制
-            let o = v6.octets();
-            (0..4).map(|w| format!("{:02X}{:02X}{:02X}{:02X}", o[w * 4 + 3], o[w * 4 + 2], o[w * 4 + 1], o[w * 4])).collect()
-        }
+// 跨平台长轮询客户端断连检测（不改动共享 fd 的 O_NONBLOCK / 超时标志，也不消费接收缓冲字节）：
+// - Unix（Linux / macOS）：MSG_PEEK | MSG_DONTWAIT 单次非阻塞探活；0 = 对端 FIN，WouldBlock/EINTR = 存活
+// - Windows：ws2_32 零超时 select + 可读时 MSG_PEEK；0 = 空闲存活，可读且 recv==0/错 = 断开
+#[cfg(unix)]
+fn tcp_peer_alive(sock: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut b = 0u8;
+    let n = unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            (&mut b as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return false; // 对端已关闭（FIN / EOF）
     }
+    if n > 0 {
+        return true; // 有待读数据（存活）
+    }
+    matches!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
 }
-fn conn_alive(server_port: u16, remote: Option<SocketAddr>) -> bool {
-    let remote = match remote {
-        Some(r) => r,
-        None => return true,
-    };
-    let needle = format!("{}:{}", hex_le(&remote.ip()), format!("{:04X}", remote.port()));
-    let lport = format!("{:04X}", server_port);
-    // 仅读与远端地址族对应的表：IPv4 查 /proc/net/tcp，IPv6 查 /proc/net/tcp6
-    //（旧实现在 IPv6 禁用的内核上遍历到 /proc/net/tcp6 读失败会误返回 true）
-    let table = match remote.ip() {
-        IpAddr::V4(_) => "/proc/net/tcp",
-        IpAddr::V6(_) => "/proc/net/tcp6",
-    };
-    let content = match std::fs::read_to_string(table) {
-        Ok(c) => c,
-        Err(_) => return true, // 非 Linux：保守视为存活
-    };
-    for line in content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        let (local, peer, st) = (cols[1], cols[2], cols[3]);
-        if peer == needle && local.rsplit(':').next() == Some(lport.as_str()) {
-            return st == "01"; // ESTABLISHED
-        }
+
+#[cfg(windows)]
+fn tcp_peer_alive(sock: &TcpStream) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct FdSet {
+        fd_count: u32,
+        fd_array: [usize; 64],
     }
-    false // 未找到连接：已关闭
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: i32,
+        tv_usec: i32,
+    }
+    const MSG_PEEK: i32 = 0x2;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn select(
+            nfds: i32,
+            readfds: *mut FdSet,
+            writefds: *mut FdSet,
+            exceptfds: *mut FdSet,
+            timeout: *const TimeVal,
+        ) -> i32;
+        fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+    }
+    let raw = sock.as_raw_socket() as usize;
+    let mut rfds = FdSet { fd_count: 1, fd_array: [0; 64] };
+    rfds.fd_array[0] = raw;
+    let tv = TimeVal { tv_sec: 0, tv_usec: 0 };
+    let ready = unsafe {
+        select(0, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &tv)
+    };
+    if ready == 0 {
+        return true; // 无待读事件：连接空闲存活
+    }
+    if ready < 0 {
+        return false;
+    }
+    let mut b = 0u8;
+    let n = unsafe { recv(raw, &mut b, 1, MSG_PEEK) };
+    if n > 0 {
+        return true;
+    }
+    if n == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tcp_peer_alive(_sock: &TcpStream) -> bool {
+    true
+}
+
+fn conn_alive(sock: Option<&TcpStream>) -> bool {
+    match sock {
+        Some(s) => tcp_peer_alive(s),
+        None => true,
+    }
 }
 
 // ---------- 长轮询计数 ----------
@@ -763,7 +803,7 @@ enum Pull {
     Behind(u64),
     TooMany,
 }
-fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bool, remote: Option<SocketAddr>) -> Pull {
+fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bool, peer_tcp: Option<&TcpStream>) -> Pull {
     let deadline = Instant::now() + LONGPOLL;
     let mut inner = room.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if resume {
@@ -813,7 +853,7 @@ fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bo
         if now >= deadline {
             return Pull::Timeout;
         }
-        if parked && !conn_alive(PORT.load(std::sync::atomic::Ordering::Relaxed), remote) {
+        if parked && !conn_alive(peer_tcp) {
             return Pull::Timeout; // 客户端已断开：释放线程与配额（响应无人收听）
         }
         // 即将挂起：先占 per-IP 配额，超限直接 429
@@ -831,7 +871,7 @@ fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bo
 }
 
 // ---------- 邀请长轮询 ----------
-fn wait_offers(world: &Arc<World>, ip: &str, remote: Option<SocketAddr>) -> Result<Vec<serde_json::Value>, ()> {
+fn wait_offers(world: &Arc<World>, ip: &str, peer_tcp: Option<&TcpStream>) -> Result<Vec<serde_json::Value>, ()> {
     let deadline = Instant::now() + LONGPOLL;
     let mut guard: Option<LongpollGuard> = None;
     let mut m = world.offers_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -844,7 +884,7 @@ fn wait_offers(world: &Arc<World>, ip: &str, remote: Option<SocketAddr>) -> Resu
         if now >= deadline {
             return Ok(vec![]);
         }
-        if !conn_alive(PORT.load(std::sync::atomic::Ordering::Relaxed), remote) {
+        if !conn_alive(peer_tcp) {
             return Ok(vec![]);
         }
         // 即将挂起才占 per-IP 配额（对齐 Node：即时应答不计数），超限 → 429
@@ -1600,7 +1640,7 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
         if !pending_offers_for(w, &ip).is_empty() {
             return json_resp(req, 200, serde_json::json!({ "offers": pending_offers_for(w, &ip) }).to_string());
         }
-        match wait_offers(w, &ip, req.remote_addr().copied()) {
+        match wait_offers(w, &ip, req.peer_tcp().as_deref()) {
             Ok(list) => json_resp(req, 200, serde_json::json!({ "offers": list }).to_string()),
             Err(()) => json_resp(req, 429, "{\"error\":\"too-many-polls\",\"retry\":1}".into()),
         }
@@ -1978,7 +2018,7 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
                     _ => return jerr(req, 400, "bad-index"),
                 };
                 let resume = hdr(&req, "X-Resume") == "1";
-                return match pull_chunk(w, &room, &ip, i, resume, req.remote_addr().copied()) {
+                return match pull_chunk(w, &room, &ip, i, resume, req.peer_tcp().as_deref()) {
                     Pull::Done(body) => {
                         let _ = req.respond(
                             Response::from_data(body)
@@ -2312,7 +2352,6 @@ fn main() {
     block_termination_signals();
 
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7777);
-    PORT.store(port, std::sync::atomic::Ordering::Relaxed);
     let host = std::env::var("HOST").unwrap_or_default();
     // HOST 未设 = 动态模式：监听 127.0.0.1 + 局域网（RFC1918）网卡，且地址后到 / 变化时
     // 自动补绑（见"监听器（动态绑定）"）；显式 HOST = 只监听该地址，绑不上直接退出。
@@ -2909,5 +2948,23 @@ mod tests {
         assert_eq!(parse_strict_digits("+1"), None);
         assert_eq!(parse_strict_digits("1 "), None);
         assert_eq!(parse_strict_digits("9007199254740992"), None);
+    }
+
+    #[test]
+    fn tcp_peer_alive_detects_disconnect() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        assert!(conn_alive(Some(&server)), "空闲活跃 TCP 连接应判为存活");
+        assert!(conn_alive(None), "无句柄时保守判为存活");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+        // 内核处理回环 FIN 后应立即判为断开（不依赖 /proc）
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while conn_alive(Some(&server)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!conn_alive(Some(&server)), "对端关闭后 conn_alive 应返回 false");
     }
 }

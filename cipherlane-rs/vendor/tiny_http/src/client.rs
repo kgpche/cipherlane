@@ -4,8 +4,9 @@ use std::io::Error as IoError;
 use std::io::Result as IoResult;
 use std::io::{BufReader, BufWriter, ErrorKind, Read};
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::common::{HTTPVersion, Method};
 use crate::util::RefinedTcpStream;
@@ -38,6 +39,9 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+
+    // [cipherlane patch] Cloned underlying TCP handle for cross-platform peer-alive checks
+    peer_tcp: Option<Arc<TcpStream>>,
 }
 
 /// Error that can happen when reading a request.
@@ -58,6 +62,7 @@ impl ClientConnection {
     ) -> ClientConnection {
         let remote_addr = read_socket.peer_addr();
         let secure = read_socket.secure();
+        let peer_tcp = read_socket.try_clone_tcp().map(Arc::new);
 
         let mut source = SequentialReaderBuilder::new(BufReader::with_capacity(1024, read_socket));
         let first_header = source.next().unwrap();
@@ -69,6 +74,7 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            peer_tcp,
         }
     }
 
@@ -174,6 +180,7 @@ impl ClientConnection {
             version.clone(),
             headers,
             *self.remote_addr.as_ref().unwrap(),
+            self.peer_tcp.clone(),
             data_source,
             writer,
         )
