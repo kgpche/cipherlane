@@ -1517,16 +1517,17 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
         ensure_listeners(ctx);
         // lan：本机首选的、此刻确实在监听的局域网地址（供回环来源的客户端升级链接/跳转
         // 目标；没有这样的地址则 null，调用方退回 location.origin / 回环）。提示一个没人
-        // 监听的地址 = 对端打不开，所以这里只认监听器表里有的
-        let lan = {
-            let listeners = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            lan_addresses().iter().map(|a| a.to_string()).find(|a| listeners.contains_key(a))
-        };
+        // 监听的地址 = 对端打不开，所以这里只认监听器表里有的。
+        // lans：全部这样的地址（多网卡 / 多网段时手机只连得通其中一个，扫码弹窗逐个可选）。
+        let (lan, lans) = listening_lans(ctx);
         return json_resp(
             req,
             200,
-            serde_json::json!({ "version": VERSION, "rooms": rooms, "startedAt": w.started_at, "lan": lan, "tls": ctx.tls.is_some() })
-                .to_string(),
+            serde_json::json!({
+                "version": VERSION, "rooms": rooms, "startedAt": w.started_at,
+                "lan": lan, "lans": lans, "tls": ctx.tls.is_some(),
+            })
+            .to_string(),
         );
     }
 
@@ -2138,19 +2139,34 @@ fn sweeper(ctx: Arc<Ctx>) {
 }
 
 // ---------- 启动 ----------
-// 默认路由网卡名（/proc/net/route 中 Destination=00000000 的第一行）。
+// 默认路由网卡名（/proc/net/route 中 Destination=00000000，跳过虚拟/VPN 网卡，取 Metric 最小项）。
 // 多网卡（如 WiFi 192.168.1.x + 热点 192.168.137.x）时，lan 提示/链接/二维码
-// 必须选"真正能出网的那个网卡"的地址——按枚举顺序挑会随接口增减漂移，
-// 对端拿到不可达地址（历史上"链接时对时错"的根源）。非 Linux 读不到则退化为原顺序。
-fn default_route_iface() -> Option<String> {
-    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+// 必须稳定选出"主出网网卡"，不依赖内核哈希顺序。非 Linux 走 UDP 路由表零发包探测兜底。
+fn parse_default_route_iface(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
     for line in content.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 2 && cols[1] == "00000000" && !cols[0].is_empty() {
-            return Some(cols[0].to_string());
+        if cols.len() >= 2 && cols[1] == "00000000" && !cols[0].is_empty() && !is_virtual_or_vpn_iface(cols[0]) {
+            let metric = cols.get(6).and_then(|m| m.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            if best.as_ref().map_or(true, |(bm, _)| metric < *bm) {
+                best = Some((metric, cols[0].to_string()));
+            }
         }
     }
-    None
+    best.map(|(_, iface)| iface)
+}
+fn default_route_iface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_route_iface(&content)
+}
+// 非 Linux 兜底：向公网地址做一次无发包 UDP connect，向 OS 路由表查询默认出网源 IPv4
+fn default_route_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    sock.connect(("1.1.1.1", 80)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && v4.is_private() => Some(v4),
+        _ => None,
+    }
 }
 // CIPHERLANE_LAN_ADDRS_FILE：网卡地址来源的覆盖（测试与特殊部署用）。设置后不再枚举网卡，
 // 而是每次调用从该文件读 IPv4 地址——每行一个、# 之后是注释、首个即 lan 提示；文件不存在
@@ -2177,19 +2193,67 @@ fn is_virtual_or_vpn_iface(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "utun",
         "tailscale", "zt", "vmnet", "vboxnet", "cni", "flannel", "podman",
-        "cilium", "kube", "lo",
+        "cilium", "kube", "lo", "meta", "clash", "mihomo", "singbox", "sing-box",
     ];
     if PREFIXES.iter().any(|p| n.starts_with(p)) {
         return true;
     }
-    // Windows 常见虚拟网卡描述（WSL / Hyper-V / VirtualBox / VMware / WireGuard）
-    const SUBSTRINGS: &[&str] = &["wsl", "vethernet", "virtualbox", "vmware", "hyper-v", "wireguard", "tailscale", "zerotier"];
+    // Windows 常见虚拟网卡与代理 TUN 描述（WSL / Hyper-V / VirtualBox / VMware / WireGuard / Clash）
+    const SUBSTRINGS: &[&str] = &[
+        "wsl", "vethernet", "virtualbox", "vmware", "hyper-v",
+        "wireguard", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "singbox",
+    ];
     SUBSTRINGS.iter().any(|s| n.contains(s))
 }
-fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
+/// 网卡的粗粒度类型。多网卡 / 多网段（有线接路由器 + Wi-Fi 连别人的热点）时手机只连得通
+/// 其中一个地址，扫码弹窗靠它把每个地址标成"Wi-Fi/热点"还是"有线/路由器"；只分这三类，
+/// 不向外暴露网卡名。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IfaceKind {
+    Wifi,
+    Wired,
+    Other,
+}
+impl IfaceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            IfaceKind::Wifi => "wifi",
+            IfaceKind::Wired => "wired",
+            IfaceKind::Other => "other",
+        }
+    }
+}
+// 无线：Linux 的 wlp3s0 / wlan0 / wlx…（一律 wl 开头）、Windows 的"WLAN / Wi-Fi"、中文系统的"无线"。
+// 无线先判：像 wlan0 这样的名字必须在第一条规则里落定，不能掉进下面的有线规则。
+fn iface_kind(name: &str) -> IfaceKind {
+    let n = name.trim().to_lowercase();
+    let has = |pats: &[&str]| pats.iter().any(|p| n.contains(p));
+    if n.starts_with("wl") || has(&["wlan", "wi-fi", "wifi", "wireless", "airport", "无线"]) {
+        return IfaceKind::Wifi;
+    }
+    // 有线：Linux 的 eth0 与可预测命名 eno / ens / enp / enx（USB 网卡）、Windows 的"Ethernet / 以太网"。
+    // macOS 的 en0 / en1 无线有线都可能是，认不出来就老实归 other，不猜。
+    if n.starts_with("eth") || n.starts_with("eno") || n.starts_with("ens") || n.starts_with("enp") || n.starts_with("enx")
+        || has(&["ethernet", "以太网", "有线"])
+    {
+        return IfaceKind::Wired;
+    }
+    IfaceKind::Other
+}
+struct LanAddr {
+    ip: std::net::Ipv4Addr,
+    kind: IfaceKind,
+}
+// 地址文件来源没有网卡名，类型只能是 other（测试与特殊部署用）
+fn lan_addrs() -> Vec<LanAddr> {
     if let Ok(path) = std::env::var("CIPHERLANE_LAN_ADDRS_FILE") {
         if !path.is_empty() {
-            return std::fs::read_to_string(&path).map(|s| parse_addrs_file(&s)).unwrap_or_default();
+            return std::fs::read_to_string(&path)
+                .map(|s| parse_addrs_file(&s))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ip| LanAddr { ip, kind: IfaceKind::Other })
+                .collect();
         }
     }
     let allow_virtual = std::env::var("CIPHERLANE_ALLOW_VIRTUAL_IFACES").map(|v| v == "1").unwrap_or(false);
@@ -2207,9 +2271,29 @@ fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
         }
     }
     let preferred = default_route_iface();
+    let preferred_ip = if preferred.is_none() { default_route_ipv4() } else { None };
     // 默认路由网卡的地址排最前（lan 提示取 [0]）；同组内保持枚举顺序稳定
-    out.sort_by_key(|(name, _)| if preferred.is_some() && *name == preferred { 0 } else { 1 });
-    out.into_iter().map(|(_, a)| a).collect()
+    out.sort_by_key(|(name, ip)| {
+        let hit = (preferred.is_some() && *name == preferred) || (preferred_ip == Some(*ip));
+        if hit { 0 } else { 1 }
+    });
+    out.into_iter()
+        .map(|(name, ip)| LanAddr { ip, kind: name.map(|n| iface_kind(&n)).unwrap_or(IfaceKind::Other) })
+        .collect()
+}
+fn lan_addresses() -> Vec<std::net::Ipv4Addr> {
+    lan_addrs().into_iter().map(|a| a.ip).collect()
+}
+// 此刻确实在监听的局域网地址，首选在前。lan = 其中的首选（旧字段：托盘 / 面板 / 启动器 /
+// 控制台二维码在用，只认一个）；lans = 全部，每项 {ip, kind}——多网卡时客户端给用户逐个可选。
+// 与 lan 同一条规则：只在枚举结果里、却没人监听的地址（绑不上 / 显式 HOST 没绑它）不提示。
+fn listening_lans(ctx: &Ctx) -> (Option<String>, Vec<serde_json::Value>) {
+    let listeners = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let live: Vec<LanAddr> =
+        lan_addrs().into_iter().filter(|a| listeners.contains_key(&a.ip.to_string())).collect();
+    let lan = live.first().map(|a| a.ip.to_string());
+    let lans = live.iter().map(|a| serde_json::json!({ "ip": a.ip.to_string(), "kind": a.kind.as_str() })).collect();
+    (lan, lans)
 }
 
 // 跨平台获取本机主机名（Linux /proc、Unix gethostname、环境变量 HOSTNAME/COMPUTERNAME）
@@ -2506,14 +2590,22 @@ fn main() {
     let mut bound: Vec<String> = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect();
     bound.sort_by_key(|a| (a.as_str() != "127.0.0.1", a.parse::<IpAddr>().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))));
     let scheme = if ctx.tls.is_some() { "https" } else { "http" };
+    let lan_kinds: HashMap<String, IfaceKind> = lan_addrs().into_iter().map(|a| (a.ip.to_string(), a.kind)).collect();
+    let multi_lan = lan_kinds.len() > 1;
     for ip in &bound {
-        println!("  →  {}://{}:{}", scheme, ip, port);
+        let tag = if multi_lan {
+            match lan_kinds.get(ip) {
+                Some(IfaceKind::Wifi) => "  [Wi-Fi]",
+                Some(IfaceKind::Wired) => "  [有线]",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        println!("  →  {}://{}:{}{}", scheme, ip, port, tag);
     }
     // 控制台二维码（手机扫码即达首页）：优先首选局域网地址
-    if let Some(primary_lan) = {
-        let listeners = ctx.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        lan_addresses().iter().map(|a| a.to_string()).find(|a| listeners.contains_key(a))
-    } {
+    if let Some(primary_lan) = listening_lans(&ctx).0 {
         let url = format!("{}://{}:{}", scheme, primary_lan, port);
         if let Ok(qr) = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Low) {
             print_banner_qr(&qr);
@@ -2904,11 +2996,46 @@ mod tests {
 
     #[test]
     fn virtual_and_vpn_ifaces_are_filtered() {
-        for bad in ["docker0", "br-1234abcd", "veth9a8b", "virbr0", "tun0", "wg0", "utun3", "tailscale0", "vmnet8", "vboxnet0", "vEthernet (WSL)"] {
+        for bad in [
+            "docker0", "br-1234abcd", "veth9a8b", "virbr0", "tun0", "wg0", "utun3",
+            "tailscale0", "vmnet8", "vboxnet0", "vEthernet (WSL)",
+            "Meta", "clash", "mihomo", "sing-box", "singbox", "ClashMeta",
+        ] {
             assert!(is_virtual_or_vpn_iface(bad), "{bad} 应被识别为虚拟/VPN 网卡");
         }
         for good in ["eth0", "enp3s0", "wlan0", "wlp2s0", "en0", "Wi-Fi", "Ethernet"] {
             assert!(!is_virtual_or_vpn_iface(good), "{good} 不应被误过滤");
+        }
+    }
+
+    #[test]
+    fn default_route_picks_lowest_metric_non_virtual_iface() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+Meta\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
+wlp3s0\t00000000\t0189A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+enp5s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+enp5s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_default_route_iface(route).as_deref(), Some("enp5s0"));
+        let only_vpn = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
+";
+        assert_eq!(parse_default_route_iface(only_vpn), None);
+    }
+
+    // 网卡类型：只分无线 / 有线两类给用户看；认不出的不猜（macOS 的 en0 无线有线都可能）
+    #[test]
+    fn iface_kind_splits_wifi_and_wired() {
+        for wifi in ["wlp3s0", "wlan0", "wlx0024d711a9b6", "WLAN", "Wi-Fi", "Wireless Network Connection", "无线网络连接", "AirPort"] {
+            assert_eq!(iface_kind(wifi), IfaceKind::Wifi, "{wifi} 应判为无线");
+        }
+        for wired in ["eth0", "eno1", "ens4", "enp2s0f0", "enp5s0", "enxc03c5909657c", "Ethernet", "以太网", "有线网络连接"] {
+            assert_eq!(iface_kind(wired), IfaceKind::Wired, "{wired} 应判为有线");
+        }
+        for other in ["en0", "en5", "bridge0", "utun3", "", "   "] {
+            assert_eq!(iface_kind(other), IfaceKind::Other, "{other:?} 认不出应归 other");
         }
     }
 

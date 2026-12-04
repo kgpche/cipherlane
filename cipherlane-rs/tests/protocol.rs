@@ -1567,6 +1567,47 @@ fn g32_explicit_host_is_static() {
     ok("显式 HOST：只监听该地址、不动态补绑，lan 提示为 null");
 }
 
+// 多网卡 / 多网段（有线接路由器 + Wi-Fi 连别人的热点）：手机只连得通其中一个网段。
+// lan 仍只给首选一个地址（托盘 / 面板 / 启动器在用，语义不变）；lans 列出此刻确实在监听的
+// 全部地址，首选在前，每项带网卡类型，客户端的扫码弹窗据此让用户选对地址。
+#[test]
+fn g35_version_lists_every_listening_lan() {
+    let _g = common::serial();
+    let dir = common::unique_dir("cl-lans");
+    // 巡检调到 1 小时：下面的地址只能由 /api/version 的同步补绑绑上
+    let (srv, file) = spawn_file_server(&dir, "127.0.0.2\n127.0.0.3\n", "3600000");
+    let p = srv.port;
+
+    let v = version(p);
+    let lans = v["lans"].as_array().expect("lans 必须是数组");
+    let ips: Vec<&str> = lans.iter().map(|x| x["ip"].as_str().unwrap_or("")).collect();
+    assert_eq!(ips, vec!["127.0.0.2", "127.0.0.3"], "两张网卡的地址都要列出，文件顺序（= 首选在前）");
+    for x in lans {
+        assert_eq!(x["kind"], "other", "地址文件来源没有网卡名，类型只能是 other：{x}");
+    }
+    assert_eq!(v["lan"], "127.0.0.2", "lan 仍是 lans 的第一个（首选）");
+    // 提示出去的每个地址都必须真的能打开：多列一个打不开的地址等于把用户引到死路上
+    for ip in ["127.0.0.2", "127.0.0.3"] {
+        let page = common::http_at(ip, p, "GET", "/", &[], None).expect("经 lans 里的地址取主页");
+        assert_eq!(page.status, 200, "{ip} 刚被列出就必须可用");
+    }
+
+    // 拔掉一张网卡：地址从枚举里消失，旧监听器还在也不再提示
+    fs::write(&file, "127.0.0.3\n").expect("写入新地址表");
+    let v = version(p);
+    let ips: Vec<&str> = v["lans"].as_array().expect("lans 必须是数组").iter().map(|x| x["ip"].as_str().unwrap_or("")).collect();
+    assert_eq!(ips, vec!["127.0.0.3"], "消失的地址必须立刻从 lans 剔除");
+    assert_eq!(v["lan"], "127.0.0.3", "lan 跟着换成仍在监听的首选");
+
+    // 一张网卡都没有：lan 为 null，lans 是空数组（不是 null，客户端不必判空两种形态）
+    fs::write(&file, "").expect("清空地址表");
+    let v = version(p);
+    assert_eq!(v["lan"], Value::Null);
+    assert_eq!(v["lans"], json!([]), "没有局域网地址时 lans 应为 []");
+    let _ = fs::remove_dir_all(&dir);
+    ok("多网卡：/api/version 的 lans 列出全部在监听的局域网地址（首选在前），lan 语义不变");
+}
+
 #[test]
 fn g33_version_flag() {
     let _g = common::serial();

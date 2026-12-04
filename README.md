@@ -10,7 +10,7 @@ Send device-to-device (X25519 key agreement) or via shareable links. Content sta
 
 English | [简体中文](README.zh-CN.md)
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.2-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2082-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.3-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2094-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -182,6 +182,9 @@ The port is taken. Start with `PORT=7788 ./cipherlane` (source build) or set `PO
 **My phone can't see devices / others can't see me?**
 All devices must be on the **same Wi-Fi/subnet**; check that the OS firewall allows the port (Windows asks once); make sure you opened the LAN address printed at startup, not `127.0.0.1` (loopback is local-only).
 
+**The phone used to connect, but not any more after switching Wi-Fi (or after the hotspot restarted)?**
+A phone on a different network comes in from a different subnet, so the address it opened before is usually unreachable. A computer that is wired to the router and on someone's hotspot (Wi-Fi) at the same time really has two LAN addresses: the home page's “扫码访问” (scan to access) dialog lists them all, labelled Wi-Fi/hotspot vs. wired/router — pick the one on the network the phone is actually on, then scan (the dialog defaults to the subnet where other devices are already online). If the phone is still on the same hotspot with the same address and just keeps spinning, while the PC hosting the hotspot connects fine: most likely the hotspot stopped forwarding traffic between its two clients after restarting — cipherlane is not rejecting anything (the phone never shows up in the server log at all). Toggle the phone's Wi-Fi off and on to re-associate; if that doesn't help, restart the hotspot, or let the phone join the router directly (steadier for large transfers too).
+
 **After a reboot the tray says "running", but other devices can't connect and clicking the tray icon doesn't open the page?**
 A boot race in v1.0.0 and earlier: systemd starts the service before Wi-Fi is up, it finds no LAN address at that moment and binds only `127.0.0.1`, never catching up. Since v1.0.1 the service binds LAN addresses as they arrive (within about a second) — no restart needed. Workaround for older versions: tray menu → stop the service → click the tray icon to start it again. To tell which situation you are in: `ss -tlnp | grep 7777` showing only `127.0.0.1:7777` means it is not bound; on v1.0.1 `journalctl -b -u cipherlane | grep '→'` shows the LAN line appearing once Wi-Fi connects.
 
@@ -238,13 +241,19 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 ```
 
 - **crypto**: ported FIPS 197 / FIPS 180-4 / RFC 7748 vectors and random cross-checks (AES-256-GCM incl. AAD, SHA-256, X25519, QR code, avatars); expected values are computed with RustCrypto crates
-- **protocol**: spawns the real Rust server binary; covers presence/invitations/accept/reject/limits/same-IP rotation/concurrent pulls/ack proofs/ETag/Host checks/link mode end to end, plus dynamic listener maintenance (addresses arriving after start, network changes, bind-failure retry, explicit `HOST`, `--version`; driven through `CIPHERLANE_LAN_ADDRS_FILE` without touching real interfaces) (CI also runs it against the musl release binary)
+- **protocol**: spawns the real Rust server binary; covers presence/invitations/accept/reject/limits/same-IP rotation/concurrent pulls/ack proofs/ETag/Host checks/link mode end to end, plus dynamic listener maintenance (addresses arriving after start, network changes, bind-failure retry, explicit `HOST`, `--version`, `lans` with several interfaces; driven through `CIPHERLANE_LAN_ADDRS_FILE` without touching real interfaces) (CI also runs it against the musl release binary)
 - **cli**: real-subprocess end-to-end against `cipherlane-cli` + the Rust server — single file / recursive directory batch (nested · CJK names · empty files · hidden entries skipped) / mixed paths / text / SIGKILL-resume, byte-level comparison
-- **browser**: a Rust CDP client drives a real headless Chrome (two-page send/receive, error paths, worker-pool assertion); auto-skips when no Chrome is available
+- **browser**: a Rust CDP client drives a real headless Chrome (two-page send/receive, error paths, worker-pool assertion, the scan-to-access dialog with several LAN addresses and same-origin secret adoption); auto-skips when no Chrome is available
 - **consistency**: README badges ↔ `Cargo.toml` version, `include_bytes!` ↔ `public/`, required bins and test targets, plus a zero-Node guard over product code, build scripts, CI workflows and README command blocks
 - **packaging** (Linux only): runs the desktop launcher shipped in the deb — extracted verbatim from `build/package.sh` and executed under `/bin/sh`, with stand-in commands on `PATH` (no real service, tray or browser is touched): the tray is started when missing, not started a second time, and the step is skipped quietly without `pgrep` or the tray binary
 
 ## Changelog
+
+**v1.0.3** (2026-12-04, full multi-NIC access & transfer resilience)
+- **New: every physical NIC IP is accessible across the homepage QR dialog, link-mode transfers, and the control panel.** `/api/version` gains `lans` (every address really being listened on right now, tagged with `wifi` / `wired` / `other`; `lan` is unchanged). With several NICs, the “扫码访问” dialog, the link-mode sending panel (`#link-nets`), and `/panel` all list every listening address with kind labels; clicking switches the link/QR host on the fly without replacing the encrypted room/key, and the QR dialog defaults to the subnet where other devices are already online while re-syncing every 3 seconds. Proxy TUN adapters (`Meta` / `clash` / `mihomo` / `sing-box`) are filtered out, and default-route selection picks the lowest-metric non-virtual interface (with a UDP route fallback on macOS/Windows)
+- **Fixed: same-origin tabs kept evicting each other's device secret, accepted offers could resurrect on home return, and transient mobile network blips aborted transfers.** A 401 on `/api/offers` now adopts the latest secret from shared storage before re-registering; accepted/rejected offers are tombstoned locally so in-flight polls cannot bring them back; `postChunk` and `getChunk` now retry transient network failures with exponential backoff (`600ms → 1500ms → 3000ms`); cross-platform TCP disconnect detection (`MSG_PEEK`) replaces Linux-only `/proc/net/tcp`
+- Tests: protocol gains `g35` (`lans` tracks live listeners); browser gains scenarios 25 & 26 (multi-address QR dialog, link-mode NIC switching, control panel multi-NIC chips, and same-origin secret adoption); server unit tests cover interface classification, proxy TUN filtering, and lowest-metric default-route parsing
+- Upgrading: `sudo dpkg -i cipherlane_1.0.3_amd64.deb`
 
 **v1.0.2** (2026-11-29, the tray icon can be brought back)
 - **Fixed: once the tray had been quit there was no way to get its icon back before the next login.** The tray is started once, at login, by its autostart entry and nothing else ever started it again — the desktop launcher only managed the service, the app list has no tray entry and installing a newer package does not restart it. After "Quit" in the tray menu the icon simply stayed away; on the dev machine it was gone for five days and only noticed when the v1.0.1 upgrade was installed. Clicking cipherlane in the app list now also makes sure the tray is running: when no tray process exists it is started with the same port and takes over the running service as usual; a tray that is already running is left untouched. The step is skipped when `pgrep` or the tray binary is missing rather than risking a second tray

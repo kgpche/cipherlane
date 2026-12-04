@@ -520,6 +520,33 @@ footer { text-align: center; color: var(--dim); font-size: 0.78rem; padding: 18p
 .qr-modal-live { margin: 10px 0 0; font-size: 0.8rem; line-height: 1.5; text-align: center; }
 .qr-modal-live.ok { color: var(--accent2); font-weight: 600; }
 
+/* 扫码弹窗的多地址选择（多网卡 / 多网段）：一排扁平胶囊单选，选中态与设备卡一致用 accent2 */
+.qr-nets { margin: 0 0 12px; }
+.modal .qr-nets-cap { margin: 0 0 8px; font-size: 0.8rem; line-height: 1.5; }
+.qr-net-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.qr-net {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1.5px solid var(--line);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.qr-net:hover { border-color: var(--accent); background: var(--btn-bg); }
+.qr-net.selected {
+  border-color: var(--accent2);
+  background: rgba(55, 212, 160, 0.1);
+  box-shadow: 0 0 0 1px rgba(55, 212, 160, 0.22);
+}
+.qr-net-kind { font-size: 0.72rem; }
+
 /* 断线重连提示横幅 */
 .offline-banner {
   background: rgba(255, 95, 107, 0.14);

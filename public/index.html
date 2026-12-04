@@ -19,7 +19,7 @@
   <p class="sub">选设备直发 · 端到端加密（AES-256-GCM · 前向保密）· 局域网 AirDrop</p>
 </header>
 
-<div id="offline-banner" class="offline-banner" role="alert" hidden>⚠ 与服务器连接中断，正在重连…</div>
+<div id="offline-banner" class="offline-banner" role="alert" hidden>⚠ 与服务器连接中断，正在重连…（请确认是否仍与电脑在同一 Wi-Fi / 局域网）</div>
 
 <main>
   <!-- 首页：设备直发 / 链接发送 -->
@@ -103,6 +103,10 @@
     <p id="send-target" class="target-row" hidden></p>
     <div id="link-row" class="link-row" hidden>
       <p class="hint">把下面的链接发给对方（同一局域网内，任意设备浏览器打开即可）：</p>
+      <div id="link-nets" class="qr-nets" hidden>
+        <p class="qr-nets-cap dim">本机有多个局域网地址，选接收端所在网络的那个：</p>
+        <div id="link-net-list" class="qr-net-list" role="radiogroup" aria-label="接收端所在网络的局域网地址"></div>
+      </div>
       <div class="link-flex">
         <code id="link"></code>
         <button id="copy" class="btn">复制链接</button>
@@ -174,12 +178,17 @@
   </div>
 </div>
 
-<!-- 手机扫码访问弹窗（首页局域网接入二维码，不含任何密钥） -->
+<!-- 手机扫码访问弹窗（首页局域网接入二维码，不含任何密钥；
+     本机有多个局域网地址时顶部多一排可点选的地址，手机连哪个网络就选哪个） -->
 <div id="qr-modal-mask" class="modal-mask" hidden>
   <div class="modal qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
     <div class="qr-modal-head">
       <h3 id="qr-modal-title">手机扫码访问</h3>
       <button id="qr-modal-close" type="button" class="link-btn qr-close" title="关闭" aria-label="关闭">✕</button>
+    </div>
+    <div id="qr-modal-nets" class="qr-nets" hidden>
+      <p class="qr-nets-cap dim">本机有多个局域网地址，选手机所在网络的那个：</p>
+      <div id="qr-modal-net-list" class="qr-net-list" role="radiogroup" aria-label="手机所在网络的局域网地址"></div>
     </div>
     <div id="qr-modal-code" class="qr qr-modal-code" hidden></div>
     <p id="qr-modal-err" class="status warn qr-modal-err" hidden></p>

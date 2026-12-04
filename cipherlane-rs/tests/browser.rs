@@ -2484,3 +2484,391 @@ fn t24_me_qr_modal_and_auto_select() {
 
     ok("首页扫码访问弹窗 + 紧凑横向胶囊卡与选中安全码条全绿");
 }
+
+// 场景 25：扫码弹窗多地址选择（多网卡 / 多网段）+ 同源多标签设备密钥收敛
+//   背景：电脑同时接路由器（有线）和别人的热点（Wi-Fi）时有两个局域网地址，手机只连得通
+//   其中一个；手机换了网络后原来那个地址就打不开了，以前界面上没有任何别的地址可选。
+//   a) 只有一个局域网地址：与以前完全一样，不出现地址选择行
+//   b) 两个地址：出现可点选的地址行（单选语义）；默认选"已有其他设备在线的那个网段"，
+//      都没有时退回服务端首选；点击切换后二维码与地址随之更新；类型不同时显示标注，相同则不显示
+//   c) 弹窗开启期间地址列表变化（换网后消失的地址）由定时刷新对齐：消失的选中项自动回退
+//   d) 同源另一个标签页重新注册轮换了设备密钥：/api/offers 的 401 先采用共享存储里的新密钥，
+//      不再清空重注册把对方踢下线（实测此前同一地址 32 秒内被重注册 12 次）
+// =====================================================================================
+#[test]
+fn t25_qr_modal_multi_lan_and_shared_secret() {
+    let _g = common::serial();
+    let Some((srv, _chrome, mut cdp)) = boot() else { return };
+    let s = srv.url();
+    let port = srv.port;
+
+    let a = cdp.new_page();
+    nav(&mut cdp, &a, &format!("{s}/"));
+    cdp.wait_for(&a, "!!my.ip", 15000, "等待本机上线");
+
+    let m = cdp.eval(
+        &a,
+        &js(
+            r##"(async () => {
+  const mask = document.querySelector('#qr-modal-mask')
+  const nets = document.querySelector('#qr-modal-nets')
+  const list = document.querySelector('#qr-modal-net-list')
+  const code = document.querySelector('#qr-modal-code')
+  const urlEl = document.querySelector('#qr-modal-url')
+  const tip = document.querySelector('#qr-modal-tip')
+  const btn = document.querySelector('#me-qr')
+  const closeBtn = document.querySelector('#qr-modal-close')
+
+  // 屏障：首个心跳会在内部触发一次真实 refreshLanHint（不 await，回包比 my.ip 晚几毫秒才写入
+  // LAN_HINT / LAN_LIST）。先串行等两次真实刷新落地再打桩，否则那次回包会在断言途中把状态
+  // 覆盖回真实值。再按住 5s 定时心跳（heartbeat 的防重入守卫）：它一 tick 就把 my.ip 改回真实值。
+  await refreshLanHint()
+  await refreshLanHint()
+  heartbeatInFlight = true
+  // 停掉后台轮询干扰，地址列表完全由下面的赋值驱动，结果确定
+  const origRefreshLan = refreshLanHint
+  const origRefreshDev = refreshDevices
+  refreshLanHint = async () => {}
+  refreshDevices = async () => {}
+  const origIp = my.ip
+  const origCache = deviceCache.slice()
+  const origHint = LAN_HINT
+  const origList = LAN_LIST.slice()
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+  const open = async () => { btn.click(); await wait(60) }
+  const chips = () => [...list.querySelectorAll('.qr-net')].map((b) => ({
+    ip: b.dataset.ip,
+    sel: b.classList.contains('selected'),
+    aria: b.getAttribute('aria-checked'),
+    kind: b.querySelector('.qr-net-kind').textContent,
+  }))
+  const chip = (ip) => list.querySelector(`.qr-net[data-ip="${ip}"]`)
+  const tipMulti = () => tip.textContent.includes('多个局域网地址')
+
+  my.ip = '192.168.137.95'
+  deviceCache.length = 0
+
+  // (a) 单地址：没有地址选择行，文案与以前一致
+  LAN_HINT = '192.168.137.91'
+  LAN_LIST = [{ ip: '192.168.137.91', kind: 'wifi' }]
+  await open()
+  const single = { netsHidden: nets.hidden, noChips: list.children.length === 0, url: urlEl.textContent, tipMulti: tipMulti() }
+  closeBtn.click()
+  await wait(20)
+
+  // (b1) 两个地址、没有别的设备在线：默认服务端首选；类型不同 → 显示标注
+  LAN_LIST = [{ ip: '192.168.137.91', kind: 'wifi' }, { ip: '192.168.1.118', kind: 'wired' }]
+  await open()
+  const noEvidence = { netsVisible: !nets.hidden, chips: chips(), url: urlEl.textContent, tipMulti: tipMulti() }
+  // (b2) 点另一个地址：选中态 / 单选语义 / 二维码 / 地址一起切换
+  chip('192.168.1.118').click()
+  await wait(30)
+  const switched = { chips: chips(), url: urlEl.textContent, hasSvg: !code.hidden && !!code.querySelector('svg.qr') }
+  closeBtn.click()
+  await wait(20)
+
+  // (b3) 另一个网段上有设备在线：默认选那个网段的地址（而不是服务端首选）
+  deviceCache.push({ ip: '192.168.1.7', id: 'win', name: '另一网段的电脑', pub: toB64(X25519.genKey().pk) })
+  await open()
+  const withEvidence = { chips: chips(), url: urlEl.textContent }
+  closeBtn.click()
+  await wait(20)
+  deviceCache.length = 0
+
+  // (b4) 两个地址类型相同（两张有线网卡）：不显示类型标注
+  LAN_HINT = '10.0.0.2'
+  LAN_LIST = [{ ip: '10.0.0.2', kind: 'wired' }, { ip: '10.0.1.2', kind: 'wired' }]
+  await open()
+  const sameKind = { chips: chips() }
+  closeBtn.click()
+  await wait(20)
+
+  // (c) 选中的地址在弹窗开启期间消失：定时刷新对齐后回退到仅剩的那个
+  LAN_HINT = '192.168.137.91'
+  LAN_LIST = [{ ip: '192.168.137.91', kind: 'wifi' }, { ip: '192.168.1.118', kind: 'wired' }]
+  await open()
+  chip('192.168.1.118').click()
+  const beforeShrink = { url: urlEl.textContent, netsVisible: !nets.hidden }
+  LAN_LIST = [{ ip: '192.168.137.91', kind: 'wifi' }]
+  await wait(3400) // 弹窗定时器第 3s 那一拍对齐地址列表
+  const afterShrink = { url: urlEl.textContent, netsHidden: nets.hidden, noChips: list.children.length === 0, stillOpen: !mask.hidden }
+  closeBtn.click()
+  await wait(20)
+
+  // ---- (d) 同源多标签密钥收敛：回到真实联网状态 ----
+  refreshLanHint = origRefreshLan
+  refreshDevices = origRefreshDev
+  my.ip = origIp
+  deviceCache.length = 0
+  deviceCache.push(...origCache)
+  LAN_HINT = origHint
+  LAN_LIST = origList.slice()
+  // 定时心跳仍按住，下面的序列不受它干扰
+  // 模拟同源另一个标签页重新注册：服务端轮换密钥，共享存储里是新值，本页内存里是旧值
+  const real = my.secret
+  const reReg = await (await fetch('/api/presence', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: my.name, pub: toB64(identity.pk) }),
+  })).json()
+  store.set('cipherlane-secret', reReg.secret)
+  const staleStatus = (await fetch('/api/offers', { headers: { 'X-Device-Secret': real } })).status
+  const beforeAdopt = my.secret
+  const changed = adoptSharedSecret()
+  const unchanged = adoptSharedSecret()
+  heartbeatInFlight = false
+  await heartbeat() // 用采用来的密钥心跳：服务端认可则原样返回、不再轮换
+  const secret = {
+    rotated: reReg.secret !== real,
+    staleStatus,
+    changed: changed === (beforeAdopt !== reReg.secret),
+    unchanged,
+    adoptedIsCurrent: my.secret === reReg.secret,
+    hbKeepsSecret: store.get('cipherlane-secret') === reReg.secret,
+  }
+  return { single, noEvidence, switched, withEvidence, sameKind, beforeShrink, afterShrink, secret }
+})()"##,
+            &[],
+        ),
+    );
+
+    assert_eq!(m["single"]["netsHidden"].as_bool(), Some(true), "单地址不应出现地址选择行: {m}");
+    assert_eq!(m["single"]["noChips"].as_bool(), Some(true), "单地址不应渲染地址按钮: {m}");
+    assert_eq!(m["single"]["tipMulti"].as_bool(), Some(false), "单地址文案不应提多个地址: {m}");
+    assert_eq!(
+        m["single"]["url"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/?to=192.168.137.95").as_str()),
+        "单地址仍按原规则生成扫码地址: {m}"
+    );
+
+    let chips_of = |k: &str| -> Vec<(String, bool, String, String)> {
+        m[k]["chips"]
+            .as_array()
+            .expect("chips 数组")
+            .iter()
+            .map(|c| {
+                (
+                    c["ip"].as_str().unwrap_or("").to_string(),
+                    c["sel"].as_bool().unwrap_or(false),
+                    c["aria"].as_str().unwrap_or("").to_string(),
+                    c["kind"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(m["noEvidence"]["netsVisible"].as_bool(), Some(true), "多地址应显示地址选择行: {m}");
+    assert_eq!(m["noEvidence"]["tipMulti"].as_bool(), Some(true), "多地址提示应说明按手机所在网络选择: {m}");
+    assert_eq!(
+        chips_of("noEvidence"),
+        vec![
+            ("192.168.137.91".into(), true, "true".into(), "Wi-Fi/热点".into()),
+            ("192.168.1.118".into(), false, "false".into(), "有线/路由器".into()),
+        ],
+        "无其他设备在线时默认选服务端首选，并按类型标注: {m}"
+    );
+    assert_eq!(
+        m["noEvidence"]["url"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/?to=192.168.137.95").as_str()),
+        "多地址默认项的扫码地址: {m}"
+    );
+    assert_eq!(
+        chips_of("switched"),
+        vec![
+            ("192.168.137.91".into(), false, "false".into(), "Wi-Fi/热点".into()),
+            ("192.168.1.118".into(), true, "true".into(), "有线/路由器".into()),
+        ],
+        "点击后选中态与 aria-checked 应切到被点的地址: {m}"
+    );
+    assert_eq!(
+        m["switched"]["url"].as_str(),
+        Some(format!("http://192.168.1.118:{port}/?to=192.168.137.95").as_str()),
+        "切换地址后扫码地址应随之更新: {m}"
+    );
+    assert_eq!(m["switched"]["hasSvg"].as_bool(), Some(true), "切换后二维码仍应渲染: {m}");
+    assert_eq!(
+        chips_of("withEvidence"),
+        vec![
+            ("192.168.137.91".into(), false, "false".into(), "Wi-Fi/热点".into()),
+            ("192.168.1.118".into(), true, "true".into(), "有线/路由器".into()),
+        ],
+        "另一个网段有设备在线时默认选那个网段: {m}"
+    );
+    assert_eq!(
+        m["withEvidence"]["url"].as_str(),
+        Some(format!("http://192.168.1.118:{port}/?to=192.168.137.95").as_str()),
+        "默认项应是有设备在线的网段地址: {m}"
+    );
+    assert_eq!(
+        chips_of("sameKind"),
+        vec![
+            ("10.0.0.2".into(), true, "true".into(), String::new()),
+            ("10.0.1.2".into(), false, "false".into(), String::new()),
+        ],
+        "类型相同时不显示类型标注: {m}"
+    );
+
+    assert_eq!(m["beforeShrink"]["netsVisible"].as_bool(), Some(true), "收缩前应有两个地址可选: {m}");
+    assert_eq!(
+        m["beforeShrink"]["url"].as_str(),
+        Some(format!("http://192.168.1.118:{port}/?to=192.168.137.95").as_str()),
+        "收缩前选中的应是被点的那一项: {m}"
+    );
+    assert_eq!(m["afterShrink"]["stillOpen"].as_bool(), Some(true), "地址列表变化不应关闭弹窗: {m}");
+    assert_eq!(m["afterShrink"]["netsHidden"].as_bool(), Some(true), "只剩一个地址后选择行应隐藏: {m}");
+    assert_eq!(m["afterShrink"]["noChips"].as_bool(), Some(true), "只剩一个地址后不应残留地址按钮: {m}");
+    assert_eq!(
+        m["afterShrink"]["url"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/?to=192.168.137.95").as_str()),
+        "选中的地址消失后应回退到仅剩的那个: {m}"
+    );
+
+    let sec = &m["secret"];
+    assert_eq!(sec["rotated"].as_bool(), Some(true), "同 IP 重新注册应轮换密钥（前提）: {m}");
+    assert_eq!(sec["staleStatus"].as_i64(), Some(401), "旧密钥此时应已失效: {m}");
+    assert_eq!(sec["changed"].as_bool(), Some(true), "adoptSharedSecret 仅在共享值不同时报变化: {m}");
+    assert_eq!(sec["unchanged"].as_bool(), Some(false), "再次采用同一密钥不应报变化: {m}");
+    assert_eq!(sec["adoptedIsCurrent"].as_bool(), Some(true), "应采用共享存储里的新密钥: {m}");
+    assert_eq!(sec["hbKeepsSecret"].as_bool(), Some(true), "采用来的密钥应被服务端认可（心跳不触发轮换）: {m}");
+
+    ok("扫码弹窗多地址选择（默认项 / 切换 / 标注 / 列表收缩）+ 同源多标签密钥收敛全绿");
+}
+
+// =====================================================================================
+// 场景 26：链接模式多网卡切换 + 控制面板多网卡芯片展示
+//   a) 链接模式发文字时多网卡显示 #link-nets 切换条，点击切换仅替换 host，保持同一 #<room>.<key> 并重绘二维码
+//   b) 控制面板 /panel 在 lans.length >= 2 时展示所有监听网卡的可点击入口，单网卡时隐藏
+// =====================================================================================
+#[test]
+fn t26_link_mode_and_panel_multi_nic() {
+    let _g = common::serial();
+    let Some((srv, _chrome, mut cdp)) = boot() else { return };
+    let s = srv.url();
+    let port = srv.port;
+
+    // (a) 链接模式多网卡地址切换
+    let a = cdp.new_page();
+    nav(&mut cdp, &a, &format!("{s}/"));
+    cdp.wait_for(&a, "!!my.ip", 15000, "等待本机上线");
+
+    let link_res = cdp.eval(
+        &a,
+        r##"(async () => {
+  await refreshLanHint()
+  await refreshLanHint()
+  heartbeatInFlight = true
+  refreshLanHint = async () => {}
+  refreshDevices = async () => {}
+  deviceCache.length = 0
+  selectedIp = null
+  LAN_HINT = '192.168.1.118'
+  LAN_LIST = [
+    { ip: '192.168.1.118', kind: 'wired' },
+    { ip: '192.168.137.91', kind: 'wifi' },
+  ]
+  const ta = document.querySelector('#text')
+  ta.value = 'multi-nic-link-mode-test'
+  ta.dispatchEvent(new Event('input'))
+  document.querySelector('#send-text').click()
+  for (let i = 0; i < 80; i++) {
+    if (!document.querySelector('#link-row').hidden && document.querySelector('#link').textContent.includes('#')) break
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  const nets = document.querySelector('#link-nets')
+  const list = document.querySelector('#link-net-list')
+  const linkEl = document.querySelector('#link')
+  const qrEl = document.querySelector('#qr')
+  const beforeUrl = linkEl.textContent
+  const beforeHash = beforeUrl.slice(beforeUrl.indexOf('#'))
+  const chipsBefore = [...list.querySelectorAll('.qr-net')].map((b) => ({
+    ip: b.dataset.ip,
+    sel: b.classList.contains('selected'),
+    kind: b.querySelector('.qr-net-kind').textContent,
+  }))
+  const second = list.querySelector('.qr-net[data-ip="192.168.137.91"]')
+  if (second) second.click()
+  const afterUrl = linkEl.textContent
+  const afterHash = afterUrl.slice(afterUrl.indexOf('#'))
+  const hasQr = !!qrEl.querySelector('svg')
+  const chipsAfter = [...list.querySelectorAll('.qr-net')].map((b) => ({
+    ip: b.dataset.ip,
+    sel: b.classList.contains('selected'),
+  }))
+  // 取消本次传输释放房间
+  document.querySelector('#cancel-send').click()
+  return {
+    netsVisible: !nets.hidden,
+    beforeUrl,
+    afterUrl,
+    sameFragment: beforeHash.length > 10 && beforeHash === afterHash,
+    hasQr,
+    chipsBefore,
+    chipsAfter,
+  }
+})()"##,
+    );
+    assert_eq!(link_res["netsVisible"].as_bool(), Some(true), "链接模式多网卡应显示地址切换行: {link_res}");
+    assert!(
+        link_res["beforeUrl"].as_str().unwrap_or("").starts_with(&format!("http://192.168.1.118:{port}/#")),
+        "默认链接应使用首选网卡: {link_res}"
+    );
+    assert!(
+        link_res["afterUrl"].as_str().unwrap_or("").starts_with(&format!("http://192.168.137.91:{port}/#")),
+        "切换网卡后链接应更新为另一张网卡: {link_res}"
+    );
+    assert_eq!(link_res["sameFragment"].as_bool(), Some(true), "切换网卡不得更换 room/key 片段: {link_res}");
+    assert_eq!(link_res["hasQr"].as_bool(), Some(true), "切换网卡后应保持二维码渲染: {link_res}");
+    assert_eq!(
+        link_res["chipsBefore"][0]["ip"].as_str(),
+        Some("192.168.1.118"),
+        "首个芯片应为首选网卡: {link_res}"
+    );
+    assert_eq!(
+        link_res["chipsAfter"][1]["sel"].as_bool(),
+        Some(true),
+        "点击后第二张网卡应处于选中态: {link_res}"
+    );
+    assert!(hidden_bad(&mut cdp, &a).is_empty(), "首页 hidden 不变量不得被破坏");
+
+    // (b) 控制面板 /panel 多网卡芯片展示与单网卡隐藏
+    let p = cdp.new_page();
+    nav(&mut cdp, &p, &format!("{s}/panel"));
+    let panel_res = cdp.eval(
+        &p,
+        r##"(() => {
+  renderLanList([
+    { ip: '192.168.1.118', kind: 'wired' },
+    { ip: '192.168.137.91', kind: 'wifi' },
+  ])
+  const wrap = document.querySelector('#lan-list-wrap')
+  const multiVisible = !wrap.hidden
+  const chips = [...document.querySelectorAll('#lan-list .lan-chip')].map((a) => ({
+    href: a.getAttribute('href'),
+    text: a.textContent,
+  }))
+  renderLanList([{ ip: '192.168.1.118', kind: 'wired' }])
+  const singleHidden = wrap.hidden
+  const singleCount = document.querySelectorAll('#lan-list .lan-chip').length
+  return { multiVisible, chips, singleHidden, singleCount }
+})()"##,
+    );
+    assert_eq!(panel_res["multiVisible"].as_bool(), Some(true), "面板多网卡时应展示全部局域网入口: {panel_res}");
+    assert_eq!(
+        panel_res["chips"][0]["href"].as_str(),
+        Some(format!("http://192.168.1.118:{port}/").as_str()),
+        "第一张网卡芯片 href: {panel_res}"
+    );
+    assert_eq!(
+        panel_res["chips"][1]["href"].as_str(),
+        Some(format!("http://192.168.137.91:{port}/").as_str()),
+        "第二张网卡芯片 href: {panel_res}"
+    );
+    assert!(
+        panel_res["chips"][0]["text"].as_str().unwrap_or("").contains("有线/路由器")
+            && panel_res["chips"][1]["text"].as_str().unwrap_or("").contains("Wi-Fi/热点"),
+        "多类型网卡芯片应带类型标注: {panel_res}"
+    );
+    assert_eq!(panel_res["singleHidden"].as_bool(), Some(true), "单网卡时面板入口应隐藏: {panel_res}");
+    assert_eq!(panel_res["singleCount"].as_i64(), Some(0), "单网卡时不应残留芯片: {panel_res}");
+    assert!(hidden_bad(&mut cdp, &p).is_empty(), "面板 hidden 不变量不得被破坏");
+
+    ok("链接模式多网卡切换 + 控制面板多网卡入口全绿");
+}

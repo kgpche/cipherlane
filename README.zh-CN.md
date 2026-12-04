@@ -10,7 +10,7 @@
 
 [English](README.md) | 简体中文
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.2-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2082-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.3-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2094-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -181,6 +181,9 @@ CLI 为原生二进制（`cipherlane-cli`），无需任何运行时。
 **手机上看不到设备 / 别人看不到我？**
 必须连**同一个 WiFi / 网段**；首次使用注意系统防火墙是否放行了端口（Windows 会弹一次询问）；确认打开的是启动时打印的局域网地址而不是 `127.0.0.1`（回环只有本机能访问）。
 
+**手机之前连得上，换了个 Wi-Fi（或热点重启过）之后就连不上了？**
+手机换了网络就从另一个网段进来，原来打开的那个地址多半不可达。电脑同时接路由器（有线）和热点（Wi-Fi）时其实有两个局域网地址：首页「扫码访问」弹窗会把它们都列出来（标着 Wi-Fi/热点、有线/路由器），手机连的是哪个网络就点哪个再扫码——弹窗默认选"已经有别的设备在线的那个网段"。如果手机仍连着原来的热点、地址也没变却一直转圈，而开热点的那台电脑自己能连：这多半是热点重启后不再在两台客户端之间转发流量，不是 cipherlane 拒绝了连接（服务日志里根本不会出现这台手机）。把手机的 Wi-Fi 关开一次重新关联；仍不行就把热点关掉重开，或者让手机直接连路由器、不经热点（大文件传输也更稳）。
+
 **开机后托盘显示"运行中"，但别的设备连不上、本机点托盘图标也打不开主页？**
 v1.0.0 及更早版本的开机竞态：服务由 systemd 在开机时拉起，比 Wi-Fi 先启动，启动那一刻找不到局域网地址，于是只绑定了 `127.0.0.1`，之后也不会再补。v1.0.1 起服务会自动补绑后到的网卡地址（最迟 1 秒），不需要重启。旧版本的临时办法：托盘菜单 → 停止服务 → 再点一次启动。判断当前是哪种情况：`ss -tlnp | grep 7777` 只看到 `127.0.0.1:7777` 就是没绑上；v1.0.1 起重启后 `journalctl -b -u cipherlane | grep '→'` 能看到 Wi-Fi 连上之后补上的那一行。
 
@@ -237,13 +240,19 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 ```
 
 - **crypto**：迁移 FIPS 197 / FIPS 180-4 / RFC 7748 标准向量与随机交叉（AES-256-GCM 含 AAD、SHA-256、X25519、二维码、头像）；期望值由 RustCrypto 计算
-- **protocol**：驱动真实 Rust 服务器二进制，覆盖在线/邀请/接受/拒绝/上限/同 IP 轮换/并发拉取/ack 凭证/ETag/Host 校验/链接模式全链路，以及监听地址动态维护（开机后地址才到、换网络、绑不上重试、显式 `HOST`、`--version`；地址来源用 `CIPHERLANE_LAN_ADDRS_FILE` 驱动，不碰真实网卡）（CI 另对 musl 发布二进制直跑）
+- **protocol**：驱动真实 Rust 服务器二进制，覆盖在线/邀请/接受/拒绝/上限/同 IP 轮换/并发拉取/ack 凭证/ETag/Host 校验/链接模式全链路，以及监听地址动态维护（开机后地址才到、换网络、绑不上重试、显式 `HOST`、`--version`、多网卡的 `lans`；地址来源用 `CIPHERLANE_LAN_ADDRS_FILE` 驱动，不碰真实网卡）（CI 另对 musl 发布二进制直跑）
 - **cli**：真实子进程端到端——`cipherlane-cli` ↔ Rust 服务器：单文件/目录递归批量（嵌套·中文·空文件·隐藏项跳过）/多路径混合/文本/SIGKILL 续传，字节级比对
-- **browser**：Rust CDP 客户端驱动真实无头 Chrome 的端到端冒烟（双页收发、错误路径、Worker 池断言）；无 Chrome 时自动跳过
+- **browser**：Rust CDP 客户端驱动真实无头 Chrome 的端到端冒烟（双页收发、错误路径、Worker 池断言、扫码弹窗多地址选择与同源标签页密钥收敛）；无 Chrome 时自动跳过
 - **consistency**：README 徽章 ↔ `Cargo.toml` 版本、`include_bytes!` ↔ `public/`、必需 bin 与测试目标，以及对产品代码/构建脚本/CI/README 命令块的零 Node 守卫
 - **packaging**（仅 Linux）：真跑 deb 里随包分发的桌面启动器——从 `build/package.sh` 原样抽出正文交给 `/bin/sh`，PATH 上全是替身命令（不碰真实的服务器、托盘和浏览器）：托盘不在时拉起、已在跑时不重复拉、没有 `pgrep` / 托盘程序时静默跳过
 
 ## 更新日志
+
+**v1.0.3**（2026-12-04，多网卡全网段直达与传输稳定性增强）
+- **新增：多网卡场景下，扫码访问弹窗、链接模式与控制面板均支持全部物理网卡地址。** `/api/version` 新增 `lans`（此刻确实在监听的全部局域网地址，带 `wifi` / `wired` / `other` 类型标注；原 `lan` 字段不变）。本机同时接入有线与 Wi-Fi/热点时，首页「扫码访问」弹窗、链接模式发送页（`#link-nets`）和控制面板 `/panel` 都会列出全部监听网卡；点击可即时切换链接与二维码的 host 而不中断当前加密房间，扫码弹窗默认优先选中已有在线设备的网段并每 3 秒与服务端同步。服务端补齐代理 TUN 虚拟网卡过滤（`Meta` / `clash` / `mihomo` / `sing-box`），默认路由改为按最低 Metric 选取非虚拟物理网卡（macOS/Windows 增加 UDP 兜底）
+- **修复：同源多标签互相踢下线、已接收邀请返回首页复活、以及弱网/切网导致传输直接中断。** `/api/offers` 收到 401 先采用共享存储里的最新密钥再决定是否重注册；已处理邀请写入本地墓碑集防止在途轮询覆盖复活；`postChunk` / `getChunk` 增加网络瞬断指数退避重试（`600ms → 1500ms → 3000ms`）；长轮询断连检测改为跨平台 `MSG_PEEK`，不再依赖 Linux 专有的 `/proc/net/tcp`
+- 测试：protocol 新增 `g35`（`lans` 实时反映监听列表）；browser 新增场景 25 与 26（扫码弹窗多地址、链接模式切换网卡、控制面板多网卡入口、同源密钥收敛）；服务端单元测试覆盖网卡分类、代理 TUN 过滤与最低 Metric 默认路由解析
+- 升级：`sudo dpkg -i cipherlane_1.0.3_amd64.deb`
 
 **v1.0.2**（2026-11-29，托盘图标找得回来）
 - **修复：托盘退出之后，到下次登录之前没有任何办法把图标找回来。** 托盘只由登录自启动项拉起一次，之后没有任何东西会再启动它——桌面启动器只管服务，应用列表里没有托盘项，安装新版本的包也不会重启它。在托盘菜单里点过"退出"之后图标就一直不在了；开发机上它消失了五天，直到安装 v1.0.1 时才被发现。现在在应用列表里点 cipherlane 会顺便确保托盘在跑：没有托盘进程就按同一个端口把它拉起来（照常接管在跑的服务），已经在跑的托盘不动。系统里没有 `pgrep` 或没有托盘程序时跳过这一步，宁可没有托盘也不冒险拉出第二个

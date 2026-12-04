@@ -53,6 +53,45 @@ function uiConfirm({ title, body, okText = '确定', danger = false }) {
 }
 
 let lanHint = null // 服务器提示的首选局域网地址（随 2s 轮询自动更新，换网/开机后连网无需刷新页面）
+let lanListSig = ''
+const KIND_LABEL = { wifi: 'Wi-Fi/热点', wired: '有线/路由器', other: '局域网' }
+
+function renderLanList(lans) {
+  const wrap = $('#lan-list-wrap')
+  const box = $('#lan-list')
+  if (!wrap || !box) return
+  const valid = (Array.isArray(lans) ? lans : []).filter((x) => x && typeof x.ip === 'string' && x.ip)
+  if (valid.length < 2) {
+    wrap.hidden = true
+    box.innerHTML = ''
+    lanListSig = ''
+    return
+  }
+  const sig = valid.map((x) => x.ip + '\u0000' + (x.kind || '')).join('\u0001')
+  wrap.hidden = false
+  if (sig === lanListSig) return
+  lanListSig = sig
+  const portPart = location.port ? ':' + location.port : ''
+  const withKind = new Set(valid.map((x) => x.kind || 'other')).size > 1
+  box.innerHTML = ''
+  for (const x of valid) {
+    const a = document.createElement('a')
+    a.className = 'lan-chip'
+    a.href = `${location.protocol}//${x.ip}${portPart}/`
+    a.target = '_blank'
+    a.rel = 'noopener'
+    const ipEl = document.createElement('span')
+    ipEl.textContent = x.ip
+    a.appendChild(ipEl)
+    if (withKind) {
+      const kEl = document.createElement('span')
+      kEl.className = 'lan-chip-kind'
+      kEl.textContent = KIND_LABEL[x.kind] || KIND_LABEL.other
+      a.appendChild(kEl)
+    }
+    box.appendChild(a)
+  }
+}
 
 async function refresh() {
   try {
@@ -61,6 +100,7 @@ async function refresh() {
     $('#rooms').textContent = j.rooms
     $('#uptime').textContent = fmtUptime(Date.now() - j.startedAt)
     lanHint = j.lan || null
+    renderLanList(j.lans)
     $('#dot').classList.add('on')
   } catch {
     $('#dot').classList.remove('on')

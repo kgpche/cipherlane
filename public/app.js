@@ -451,10 +451,15 @@ async function api(path, opts = {}, ms = 10_000) {
   }
   return r
 }
+// 瞬时网络错误重试退避（抗移动 Wi-Fi / 热点 1~3 秒闪断）：
+// postChunk 有幂等 X-Chunk-Seq、续传 getChunk 有 X-Resume 只读回放，重试安全；
+// 设备直发 getChunk 若服务端已消费则会返回明确 410 快速报错，绝不静默损坏。
+const NET_RETRY_MS = [600, 1500, 3000]
 // seq = 分片全局序号（0=元信息，数据片从 1 连续）。X-Chunk-Seq 用于幂等重投：
-// 超时/429 重试复用同一 seq，服务端可识别"已收下但响应丢失"的重复投递；409 = 服务端
+// 超时/429/瞬时断网重试复用同一 seq，服务端可识别"已收下但响应丢失"的重复投递；409 = 服务端
 // 计数与客户端不一致（out-of-order），必须明确报错让用户重发，绝不能隐式重排。
 async function postChunk(room, token, bytes, seq, signal) {
+  let netErrs = 0
   for (;;) {
     let r
     try {
@@ -467,9 +472,11 @@ async function postChunk(room, token, bytes, seq, signal) {
         body: bytes,
         signal,
       }, 30_000)
+      netErrs = 0
     } catch (e) {
       if (signal && signal.aborted) throw new Error('已取消')
       if (e && e.name === 'TimeoutError') { await sleep(500); continue } // 连接停滞:重连重投(同一 seq)
+      if (netErrs < NET_RETRY_MS.length) { await sleep(NET_RETRY_MS[netErrs++]); continue }
       throw e
     }
     if (r.status === 409) {
@@ -488,6 +495,7 @@ async function postChunk(room, token, bytes, seq, signal) {
 }
 let chunkReqSeq = 0
 async function getChunk(room, i, signal, resumable = true) {
+  let netErrs = 0
   for (;;) {
     // 分片一次性消费：URL 带唯一序号 + cache:'no-store'，确保并发同序号请求
     // 各自独立到达服务器（否则浏览器/代理可能合并 in-flight 请求，把同一份
@@ -498,9 +506,11 @@ async function getChunk(room, i, signal, resumable = true) {
       // 仅链接模式带 X-Resume（可续传/只读回放）；设备直发不续传，走经典取走即焚
       const headers = resumable ? { 'X-Resume': '1' } : {}
       r = await fetchT(`/api/rooms/${room}/chunk?i=${i}&n=${chunkReqSeq++}`, { signal, cache: 'no-store', headers }, 35_000)
+      netErrs = 0
     } catch (e) {
       if (signal && signal.aborted) throw new Error('已取消')
       if (e && e.name === 'TimeoutError') continue // 连接停滞:重连再等
+      if (netErrs < NET_RETRY_MS.length) { await sleep(NET_RETRY_MS[netErrs++]); continue }
       throw e
     }
     if (r.status === 408) continue // 长轮询到期，立刻重试继续等
@@ -746,6 +756,18 @@ const my = {
   ip: null,
   secret: store.get('cipherlane-secret') || null, // 存 localStorage：同浏览器多标签共享，避免互踩轮换
 }
+
+// 设备密钥在同源标签页之间经 localStorage 共享，而服务端一个 IP 只认最后一次注册的密钥：
+// 别的标签页刚重新注册过，本页内存里的旧值就失效了（/api/offers 回 401）。此时若各自清空
+// 重注册，两边会互相把对方踢下线、无休止地轮换（实测同一地址 32 秒内被重注册 12 次）。
+// 所以收到 401 先采用共享存储里的最新值，它也不行才真的重注册。返回本次是否发生了变化。
+function adoptSharedSecret() {
+  const shared = store.get('cipherlane-secret')
+  if (!shared) return false
+  const changed = shared !== my.secret
+  my.secret = shared
+  return changed
+}
 let selectedIp = null       // 设备直发的目标
 let deviceCache = []        // 最近一次设备列表
 
@@ -773,6 +795,7 @@ async function refreshLanHint() {
   try {
     const j = await (await fetchT('/api/version', {}, 5_000)).json()
     LAN_HINT = j.lan || null
+    LAN_LIST = parseLanList(j.lans)
   } catch {}
 }
 
@@ -1102,6 +1125,7 @@ async function previewOffer(o, card) {
 }
 
 async function rejectOffer(o) {
+  adoptSharedSecret() // 用共享存储里的最新密钥发请求（别的标签页可能刚轮换过）
   markOfferHandled(o.id)
   incomingOffers.delete(o.id)
   if (incomingOffers.size === 0) notifyNewOffer.stop()
@@ -1111,6 +1135,7 @@ async function rejectOffer(o) {
 
 async function acceptOffer(o) {
   if (!o._ready) return
+  adoptSharedSecret() // 用共享存储里的最新密钥发请求（别的标签页可能刚轮换过）
   // TOFU：发送方公钥与此前记录不一致时，接受前必须二次确认（防服务器调包公钥）
   if (o._fpChanged) {
     const go = await uiConfirm({
@@ -1189,7 +1214,11 @@ async function pollOffers() {
       // 长轮询：无待处理邀请时服务端阻塞至多 25s（新邀请即时唤醒）；有待处理邀请时服务端会立即返回，
       // 按耗时节流到 ≥1s 间隔，避免待确认期间高频空转刷爆 /api/offers 并与 accept/reject 竞态
       const r = await fetchT('/api/offers', { headers: { 'X-Device-Secret': my.secret } }, 35_000)
-      if (r.status === 401) { my.secret = null; await heartbeat(); continue }
+      if (r.status === 401) {
+        // 先采用共享存储里的最新密钥（同源别的标签页刚轮换过，见 adoptSharedSecret）；它也不行才清空重注册
+        if (adoptSharedSecret()) continue
+        my.secret = null; await heartbeat(); continue
+      }
       if (!r.ok) { await sleep(2000); continue }
       const j = await r.json()
       reconcileOffers(j.offers || [])
@@ -1396,7 +1425,10 @@ async function startSend(kind, payload, target) {
   }
   $('#link-row').hidden = !link
   const qrBox = $('#qr')
-  if (link) {
+  const linkNetsWrap = $('#link-nets')
+  const linkNetList = $('#link-net-list')
+  const renderLinkFor = (url) => {
+    link = url
     $('#link').textContent = link
     try {
       // 手机扫码直达；链接超长（>271B）则隐藏二维码
@@ -1404,7 +1436,61 @@ async function startSend(kind, payload, target) {
       qrBox.innerHTML = qrSvg ? qrSvg + '<p class="qr-cap">📱 手机扫码接收</p>' : ''
       qrBox.hidden = !qrSvg
     } catch { qrBox.hidden = true }
+  }
+  if (link) {
+    const fragPart = '/#' + room + '.' + toB64(key)
+    let linkChosenIp = null
+    let linkNetsSig = ''
+    const renderLinkNets = () => {
+      if (!linkNetsWrap || !linkNetList) return
+      const lans = accessLans()
+      if (lans.length < 2) {
+        linkNetsWrap.hidden = true
+        linkNetList.innerHTML = ''
+        linkNetsSig = ''
+        linkChosenIp = null
+        renderLinkFor(publicOrigin() + fragPart)
+        return
+      }
+      linkNetsWrap.hidden = false
+      if (!lans.some((x) => x.ip === linkChosenIp)) linkChosenIp = pickDefaultLan(lans).ip
+      const sig = lans.map((x) => x.ip + '\u0000' + x.kind).join('\u0001')
+      if (sig !== linkNetsSig) {
+        linkNetsSig = sig
+        const withKind = new Set(lans.map((x) => x.kind)).size > 1
+        linkNetList.innerHTML = ''
+        for (const x of lans) {
+          const on = x.ip === linkChosenIp
+          const b = document.createElement('button')
+          b.type = 'button'
+          b.className = 'qr-net' + (on ? ' selected' : '')
+          b.dataset.ip = x.ip
+          b.setAttribute('role', 'radio')
+          b.setAttribute('aria-checked', on ? 'true' : 'false')
+          if (x.ip === location.hostname) b.title = '本页当前使用的地址'
+          b.innerHTML = '<span class="qr-net-ip"></span><span class="qr-net-kind dim"></span>'
+          b.querySelector('.qr-net-ip').textContent = x.ip
+          b.querySelector('.qr-net-kind').textContent = withKind ? (LAN_KIND_LABEL[x.kind] || '') : ''
+          b.onclick = () => {
+            if (linkChosenIp === x.ip) return
+            linkChosenIp = x.ip
+            for (const el of linkNetList.children) {
+              const now = el.dataset.ip === linkChosenIp
+              el.classList.toggle('selected', now)
+              el.setAttribute('aria-checked', now ? 'true' : 'false')
+            }
+            renderLinkFor(originForHost(linkChosenIp) + fragPart)
+          }
+          linkNetList.appendChild(b)
+        }
+      }
+      renderLinkFor(originForHost(linkChosenIp) + fragPart)
+    }
+    renderLinkNets()
+    // 后台对齐一次最新网卡列表（发送前可能刚切网/插网线）
+    refreshLanHint().then(() => { if (!finished && !ctl.signal.aborted && !$('#view-send').hidden) renderLinkNets() })
   } else {
+    if (linkNetsWrap) linkNetsWrap.hidden = true
     qrBox.hidden = true
   }
   setBar('bar-sent', 0); setBar('bar-pulled', 0)
@@ -2228,6 +2314,11 @@ document.addEventListener('paste', (e) => {
 
 // 链接/QR 的公共来源：回环打开时升级为 LAN 地址（对方可达），由服务器 /api/version 提示
 let LAN_HINT = null
+// 全部可用局域网地址 [{ ip, kind }]：此刻确实在监听的私网 IPv4，服务端首选在前。
+// 多网卡 / 多网段（有线接路由器 + Wi-Fi 连别人的热点）时手机只连得通其中一个——手机换了
+// 网络后原来那个地址就打不开了，界面上却没有任何别的地址可选。扫码弹窗据此逐个可选。
+// LAN_HINT 仍是可达性的闸门：它为 null 时一律当作"没有局域网地址"（与 lans 是否为空无关）。
+let LAN_LIST = []
 refreshLanHint()
 // 启动时清理"房间已不在服务器上"的断点记录（后台进行，不阻塞界面）
 pruneResumeRecords().catch(() => {})
@@ -2243,16 +2334,57 @@ function publicOrigin() {
   }
   return location.origin
 }
-
-// 首页「扫码访问」二维码弹窗：不含任何密钥；非回环本机附 ?to=<ip> 供扫码端自动选中
-function buildAccessTarget() {
-  const loop = isLoopbackHost(location.hostname)
-  if (loop && !LAN_HINT) return { reachable: false, url: null, autoSelect: false, upgraded: false }
-  const base = publicOrigin()
-  const attachTo = !!(my.ip && !isLoopbackHost(my.ip))
-  const url = attachTo ? `${base}/?to=${encodeURIComponent(my.ip)}` : `${base}/`
-  return { reachable: true, url, autoSelect: attachTo, upgraded: loop && !!LAN_HINT }
+function isIPv4(s) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) && s.split('.').every((x) => +x <= 255)
 }
+// /api/version 的 lans 归一化：只认合法 IPv4、去重、保持服务端给的顺序（首选在前）。
+// 旧服务器没有 lans 字段 → 空数组，弹窗退化为只有 LAN_HINT 一个地址。
+function parseLanList(lans) {
+  const out = []
+  for (const x of Array.isArray(lans) ? lans : []) {
+    const o = typeof x === 'string' ? { ip: x } : (x && typeof x === 'object' ? x : null)
+    if (!o) continue
+    const ip = String(o.ip || '').trim()
+    const kind = o.kind === 'wifi' || o.kind === 'wired' ? o.kind : 'other'
+    if (isIPv4(ip) && !out.some((y) => y.ip === ip)) out.push({ ip, kind })
+  }
+  return out
+}
+// 扫码弹窗可选的地址：LAN_HINT（服务端首选，排最前）∪ 服务端其余地址 ∪ 本页当前使用的地址。
+// 页面既然是从当前地址打开的，它至少对打开者可达——它不在服务端列表里时（域名访问 /
+// 显式 HOST / 旧服务器）也列出来并排在最前，而不是像以前那样把它当作唯一选项藏起其余的。
+function accessLans() {
+  const list = LAN_HINT ? LAN_LIST.filter((x) => x.ip !== LAN_HINT).map((x) => ({ ...x })) : []
+  if (LAN_HINT) list.unshift({ ip: LAN_HINT, kind: LAN_LIST.find((x) => x.ip === LAN_HINT)?.kind || 'other' })
+  const host = location.hostname
+  if (host && !isLoopbackHost(host) && !list.some((x) => x.ip === host)) list.unshift({ ip: host, kind: 'other' })
+  return list
+}
+// 默认选中哪个地址：优先"已经有别的设备在线的那个网段"（同 /24 视为同网段——热点和路由器
+// 哪个在用，在线设备就是证据，手机多半和它们在同一网络），其次本页当前使用的地址，
+// 最后才是服务端首选
+function pickDefaultLan(lans) {
+  const seg = (ip) => ip.split('.').slice(0, 3).join('.')
+  const online = new Set(
+    deviceCache.filter((d) => d.ip !== my.ip && !isLoopbackHost(d.ip)).map((d) => seg(d.ip)))
+  const score = (x) => (online.has(seg(x.ip)) ? 2 : 0) + (x.ip === location.hostname ? 1 : 0)
+  return lans.reduce((best, x) => (score(x) > score(best) ? x : best), lans[0])
+}
+const LAN_KIND_LABEL = { wifi: 'Wi-Fi/热点', wired: '有线/路由器', other: '局域网' }
+function originForHost(ip) {
+  const portPart = location.port ? ':' + location.port : ''
+  const host = ip.includes(':') && !ip.startsWith('[') ? `[${ip}]` : ip
+  return `${location.protocol}//${host}${portPart}`
+}
+// 以指定局域网地址拼出扫码访问入口（不含任何密钥）。非回环本机附 ?to=<my.ip> 供扫码端自动选中：
+// 设备列表是服务端的全局视图，本机在列表里的 IP 与手机走哪个地址进来无关。
+function accessTargetFor(ip) {
+  const base = originForHost(ip)
+  const attachTo = !!(my.ip && !isLoopbackHost(my.ip))
+  return { reachable: true, url: attachTo ? `${base}/?to=${encodeURIComponent(my.ip)}` : `${base}/`, autoSelect: attachTo, upgraded: isLoopbackHost(location.hostname) }
+}
+// 首页「扫码访问」二维码弹窗：不含任何密钥；非回环本机附 ?to=<ip> 供扫码端自动选中。
+// 本机有多个局域网地址时顶部多一排可点选的地址（见 accessLans），二维码/地址随选中项切换。
 {
   const trigger = $('#me-qr')
   const mask = $('#qr-modal-mask')
@@ -2264,8 +2396,15 @@ function buildAccessTarget() {
   const copyBtn = $('#qr-modal-copy')
   const tipEl = $('#qr-modal-tip')
   const liveEl = $('#qr-modal-live')
+  const netsWrap = $('#qr-modal-nets')
+  const netList = $('#qr-modal-net-list')
   let lastFocus = null
   let currentUrl = ''
+  // 多地址时当前选中的那个；单地址时为 null（弹窗与以前完全一样）
+  let selLan = null
+  // 已渲染的地址列表签名（地址 + 类型）：没变就不重建按钮，点击只切换选中态
+  let netsSig = ''
+  let tick = 0
 
   const closeQrModal = () => {
     if (!qrModalOpen) return
@@ -2279,7 +2418,7 @@ function buildAccessTarget() {
   const onQrKey = (e) => {
     if (e.key === 'Escape') { closeQrModal(); return }
     if (e.key === 'Tab') {
-      const focusables = [closeBtn, copyBtn].filter((el) => el && !el.hidden && el.offsetParent !== null)
+      const focusables = [closeBtn, ...netList.children, copyBtn].filter((el) => el && !el.hidden && el.offsetParent !== null)
       if (!focusables.length) return
       const first = focusables[0], last = focusables[focusables.length - 1]
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
@@ -2287,54 +2426,113 @@ function buildAccessTarget() {
     }
   }
 
-  const openQrModal = async () => {
-    lastFocus = document.activeElement
-    if (!my.ip) await heartbeat()
-    if (isLoopbackHost(location.hostname) && !LAN_HINT) await refreshLanHint()
-    const target = buildAccessTarget()
-    qrBaselineIps = new Set(deviceCache.filter((d) => d.ip !== my.ip).map((d) => d.ip))
-    qrModalOpen = true
-
-    if (!target.reachable) {
+  // 多地址时渲染一排可点选的地址（单选语义）。类型标注只在列表里确有不同类型时出现——
+  // 两张有线网卡都写"有线/路由器"只是噪音。
+  function renderNets(lans) {
+    if (lans.length < 2) {
+      netsWrap.hidden = true
+      netList.innerHTML = ''
+      netsSig = ''
+      selLan = null
+      return
+    }
+    netsWrap.hidden = false
+    if (!lans.some((x) => x.ip === selLan)) selLan = pickDefaultLan(lans).ip
+    const sig = lans.map((x) => x.ip + '\u0000' + x.kind).join('\u0001')
+    if (sig === netsSig) return
+    netsSig = sig
+    const withKind = new Set(lans.map((x) => x.kind)).size > 1
+    netList.innerHTML = ''
+    for (const x of lans) {
+      const on = x.ip === selLan
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'qr-net' + (on ? ' selected' : '')
+      b.dataset.ip = x.ip
+      b.setAttribute('role', 'radio')
+      b.setAttribute('aria-checked', on ? 'true' : 'false')
+      if (x.ip === location.hostname) b.title = '本页当前使用的地址'
+      b.innerHTML = '<span class="qr-net-ip"></span><span class="qr-net-kind dim"></span>'
+      b.querySelector('.qr-net-ip').textContent = x.ip
+      b.querySelector('.qr-net-kind').textContent = withKind ? LAN_KIND_LABEL[x.kind] : ''
+      b.onclick = () => {
+        if (selLan === x.ip) return
+        selLan = x.ip
+        for (const el of netList.children) {
+          const now = el.dataset.ip === selLan
+          el.classList.toggle('selected', now)
+          el.setAttribute('aria-checked', now ? 'true' : 'false')
+        }
+        renderTarget(lans)
+      }
+      netList.appendChild(b)
+    }
+  }
+  function renderTarget(lans) {
+    if (!lans.length) {
       currentUrl = ''
       codeBox.hidden = true
       codeBox.innerHTML = ''
       urlRow.hidden = true
       errBox.hidden = false
       errBox.textContent = '未检测到局域网地址：请确认设备已连入 Wi-Fi，或检查服务是否仅监听了 127.0.0.1（HOST 配置）。'
-      tipEl.textContent = '连入局域网后重新点击即可生成可供手机扫码的地址。'
+      tipEl.textContent = '连入局域网后这里会自动出现可供手机扫码的地址。'
       liveEl.hidden = true
+      return
+    }
+    const target = accessTargetFor(selLan || lans[0].ip)
+    currentUrl = target.url
+    const svg = QRCode.svg(target.url, 200)
+    if (svg) {
+      codeBox.innerHTML = svg
+      codeBox.hidden = false
+      errBox.hidden = true
     } else {
-      currentUrl = target.url
-      const svg = QRCode.svg(target.url, 200)
-      if (svg) {
-        codeBox.innerHTML = svg
-        codeBox.hidden = false
-        errBox.hidden = true
-      } else {
-        codeBox.hidden = true
-        codeBox.innerHTML = ''
-        errBox.hidden = false
-        errBox.textContent = '当前地址超过二维码容量上限（271B），请直接复制下方地址访问。'
-      }
-      urlEl.textContent = target.url
-      urlRow.hidden = false
-      const httpsNote = location.protocol === 'https:' ? '（内网自签 HTTPS 需先信任 CA 证书）' : ''
-      tipEl.textContent = target.autoSelect
+      codeBox.hidden = true
+      codeBox.innerHTML = ''
+      errBox.hidden = false
+      errBox.textContent = '当前地址超过二维码容量上限（271B），请直接复制下方地址访问。'
+    }
+    urlEl.textContent = target.url
+    urlRow.hidden = false
+    const httpsNote = location.protocol === 'https:' ? '（内网自签 HTTPS 需先信任 CA 证书）' : ''
+    tipEl.textContent = lans.length > 1
+      ? `本机有多个局域网地址：手机连的是哪个网络，就点上面的对应地址再扫码；扫码后自动选中本机。${httpsNote}`
+      : target.autoSelect
         ? `请确保手机与本机在同一 Wi-Fi / 局域网下；扫码后会自动选中本机，可直接发文件。${httpsNote}`
         : (target.upgraded
           ? `已自动切换为局域网地址；请确保手机与本机在同一 Wi-Fi 下扫码访问。${httpsNote}`
           : `请确保手机与本机在同一 Wi-Fi / 局域网下；扫码后即可双向直传。${httpsNote}`)
-      updateQrModalLive(deviceCache.filter((d) => d.ip !== my.ip))
-      // 弹窗开启期间加快设备列表刷新（1.5s），手机扫码后近乎实时看到上线反馈
-      if (qrPollTimer) clearInterval(qrPollTimer)
-      qrPollTimer = setInterval(() => { refreshDevices() }, 1500)
-      refreshDevices()
-    }
+  }
+  // 弹窗内容整体对账：地址列表（Wi-Fi 刚连上 / 换网后多出或消失的地址）→ 二维码与地址 → 上线提示。
+  // 上线提示只在能扫码时有意义：没有局域网地址时它只会顶着告警显示一句"等待手机扫码加入"。
+  function renderModal() {
+    const lans = accessLans()
+    renderNets(lans)
+    renderTarget(lans)
+    if (lans.length) updateQrModalLive(deviceCache.filter((d) => d.ip !== my.ip))
+  }
 
+  const openQrModal = async () => {
+    lastFocus = document.activeElement
+    if (!my.ip) await heartbeat()
+    qrBaselineIps = new Set(deviceCache.filter((d) => d.ip !== my.ip).map((d) => d.ip))
+    qrModalOpen = true
+    renderModal() // 先用已有的地址列表立即画出，点击不等网络
     mask.hidden = false
     closeBtn.focus()
     document.addEventListener('keydown', onQrKey)
+    // 弹窗开启期间加快设备列表刷新（1.5s），手机扫码后近乎实时看到上线反馈；
+    // 地址列表每 3s 与服务端对齐一次：换网后多出 / 消失的地址、以及"还没连上局域网"
+    // 的空态都自动更新，不用关掉弹窗再点一次。打开这一刻也先对齐一次（页面加载后可能换过网）
+    if (qrPollTimer) clearInterval(qrPollTimer)
+    tick = 0
+    qrPollTimer = setInterval(() => {
+      refreshDevices()
+      if (tick++ % 2 === 1) refreshLanHint().then(renderModal, renderModal)
+    }, 1500)
+    refreshDevices()
+    refreshLanHint().then(renderModal, renderModal)
   }
 
   if (trigger && mask) {
