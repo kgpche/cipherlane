@@ -108,28 +108,22 @@ impl CipherlaneTray {
         format!("http://127.0.0.1:{}", port())
     }
     // 主页用 LAN 地址打开：经回环打开会让链接/二维码变成 127.0.0.1（对方不可达）。
-    // 与服务器 /api/version 的 lan 字段同源（含"默认路由网卡优先"的排序），避免两处各挑各的
+    // 严格以服务器 /api/version 的 lan 字段为准（只打开服务端确实在监听的地址）；
+    // 服务器报 lan:null（无局域网/显式 HOST=127.0.0.1 等）时退回本机回环，绝不猜未监听的网卡 IP。
     fn lan_base(&self) -> String {
-        let lan = http_get_json("/api/version")
+        let ver = http_get_json("/api/version");
+        let scheme = ver
+            .as_ref()
+            .and_then(|j| j.get("tls").and_then(|v| v.as_bool()))
+            .filter(|&b| b)
+            .map(|_| "https")
+            .unwrap_or("http");
+        let lan = ver
             .and_then(|j| j.get("lan").and_then(|v| v.as_str()).map(String::from))
             .filter(|s| !s.is_empty());
         match lan {
-            Some(ip) => format!("http://{}:{}", ip, port()),
-            None => {
-                // 服务器未就绪/lan:null：退回本地枚举（再退回环）
-                let lan = if_addrs::get_if_addrs()
-                    .ok()
-                    .map(|v| {
-                        v.into_iter()
-                            .filter_map(|i| match i.ip() {
-                                std::net::IpAddr::V4(v4) if !v4.is_loopback() && v4.is_private() => Some(v4),
-                                _ => None,
-                            })
-                            .next()
-                    })
-                    .flatten();
-                format!("http://{}:{}", lan.map(|a| a.to_string()).unwrap_or_else(|| "127.0.0.1".into()), port())
-            }
+            Some(ip) => format!("{}://{}:{}", scheme, ip, port()),
+            None => format!("{}://127.0.0.1:{}", scheme, port()),
         }
     }
     fn start_server(&mut self) {

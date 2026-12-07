@@ -10,7 +10,7 @@ Send device-to-device (X25519 key agreement) or via shareable links. Content sta
 
 English | [简体中文](README.zh-CN.md)
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.3-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2094-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.4-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2096-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -248,6 +248,11 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 - **packaging** (Linux only): runs the desktop launcher shipped in the deb — extracted verbatim from `build/package.sh` and executed under `/bin/sh`, with stand-in commands on `PATH` (no real service, tray or browser is touched): the tray is started when missing, not started a second time, and the step is skipped quietly without `pgrep` or the tray binary
 
 ## Changelog
+
+**v1.0.4** (2026-12-07, fix systemd boot LAN discovery & tray fallback)
+- **Fixed: after rebooting under systemd, `cipherlane` only listened on `127.0.0.1` while the tray opened an unreachable LAN IP.** `cipherlane.service` had `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` without `AF_NETLINK`, which blocked Linux `getifaddrs()` (`NETLINK_ROUTE`) so `/api/version` reported `"lan": null` forever after boot; meanwhile `cipherlane-tray` ignored `"lan": null` and guessed a local IP itself, opening a URL the server was not listening on. `cipherlane.service` now permits `AF_NETLINK`, the server logs once and falls back to `AF_INET` `ioctl(SIOCGIFCONF)` on Linux if `getifaddrs()` ever fails, and the tray strictly follows `/api/version` (`lan` / `tls`, falling back to `127.0.0.1` when `lan` is `null`)
+- Tests: unit test `linux_ioctl_ifaces_covers_loopback_and_lan` verifies the `SIOCGIFCONF` fallback; `packaging` adds `systemd_unit_allows_netlink_for_lan_discovery`
+- Upgrading: `sudo dpkg -i cipherlane_1.0.4_amd64.deb`
 
 **v1.0.3** (2026-12-04, full multi-NIC access & transfer resilience)
 - **New: every physical NIC IP is accessible across the homepage QR dialog, link-mode transfers, and the control panel.** `/api/version` gains `lans` (every address really being listened on right now, tagged with `wifi` / `wired` / `other`; `lan` is unchanged). With several NICs, the “扫码访问” dialog, the link-mode sending panel (`#link-nets`), and `/panel` all list every listening address with kind labels; clicking switches the link/QR host on the fly without replacing the encrypted room/key, and the QR dialog defaults to the subnet where other devices are already online while re-syncing every 3 seconds. Proxy TUN adapters (`Meta` / `clash` / `mihomo` / `sing-box`) are filtered out, and default-route selection picks the lowest-metric non-virtual interface (with a UDP route fallback on macOS/Windows)

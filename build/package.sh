@@ -240,7 +240,9 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK 是 Linux getifaddrs() 枚举网卡地址所必需的（NETLINK_ROUTE）；
+# 缺少它会让服务在 systemd 下永远拿不到局域网 IP、只监听 127.0.0.1。
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

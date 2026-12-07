@@ -2244,6 +2244,66 @@ struct LanAddr {
     ip: std::net::Ipv4Addr,
     kind: IfaceKind,
 }
+// Linux 兜底：当 getifaddrs() 因沙箱拦截 AF_NETLINK（如旧 systemd RestrictAddressFamilies 未放行
+// AF_NETLINK）而失败时，通过普通 AF_INET UDP 套接字的 SIOCGIFCONF ioctl 枚举所有已配置 IPv4 的网卡。
+#[cfg(target_os = "linux")]
+fn linux_ioctl_ipv4_ifaces() -> Vec<(String, std::net::Ipv4Addr)> {
+    struct Fd(libc::c_int);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Vec::new();
+    }
+    let fd = Fd(raw);
+    let mut cap = 64usize;
+    loop {
+        let mut reqs: Vec<libc::ifreq> = vec![unsafe { std::mem::zeroed() }; cap];
+        let byte_cap = reqs.len() * std::mem::size_of::<libc::ifreq>();
+        let mut ifc: libc::ifconf = unsafe { std::mem::zeroed() };
+        ifc.ifc_len = byte_cap as libc::c_int;
+        ifc.ifc_ifcu.ifcu_req = reqs.as_mut_ptr();
+        let rc = unsafe { libc::ioctl(fd.0, libc::SIOCGIFCONF as _, &mut ifc) };
+        if rc < 0 {
+            return Vec::new();
+        }
+        let used = (ifc.ifc_len.max(0) as usize).min(byte_cap);
+        if used + std::mem::size_of::<libc::ifreq>() >= byte_cap && cap < 1024 {
+            cap *= 2;
+            continue;
+        }
+        let count = used / std::mem::size_of::<libc::ifreq>();
+        let mut out = Vec::with_capacity(count);
+        for req in &reqs[..count] {
+            unsafe {
+                let sa = req.ifr_ifru.ifru_addr;
+                if sa.sa_family as libc::c_int != libc::AF_INET {
+                    continue;
+                }
+                let sin: libc::sockaddr_in = std::ptr::read_unaligned(&sa as *const libc::sockaddr as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name_bytes: Vec<u8> = req
+                    .ifr_name
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8)
+                    .collect();
+                let name = String::from_utf8_lossy(&name_bytes).into_owned();
+                out.push((name, ip));
+            }
+        }
+        return out;
+    }
+}
+
+// 枚举全部物理网卡地址失败时只告警一次，避免 1s 巡检刷屏
+static IFADDR_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // 地址文件来源没有网卡名，类型只能是 other（测试与特殊部署用）
 fn lan_addrs() -> Vec<LanAddr> {
     if let Ok(path) = std::env::var("CIPHERLANE_LAN_ADDRS_FILE") {
@@ -2258,14 +2318,33 @@ fn lan_addrs() -> Vec<LanAddr> {
     }
     let allow_virtual = std::env::var("CIPHERLANE_ALLOW_VIRTUAL_IFACES").map(|v| v == "1").unwrap_or(false);
     let mut out: Vec<(Option<String>, std::net::Ipv4Addr)> = vec![];
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        for i in ifaces {
-            if !allow_virtual && is_virtual_or_vpn_iface(&i.name) {
-                continue;
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => {
+            for i in ifaces {
+                if !allow_virtual && is_virtual_or_vpn_iface(&i.name) {
+                    continue;
+                }
+                if let std::net::IpAddr::V4(v4) = i.ip() {
+                    if !v4.is_loopback() && v4.is_private() && !out.iter().any(|(_, a)| *a == v4) {
+                        out.push((Some(i.name), v4));
+                    }
+                }
             }
-            if let std::net::IpAddr::V4(v4) = i.ip() {
+        }
+        Err(e) => {
+            if !IFADDR_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                eprintln!(
+                    "[listen] getifaddrs 枚举网卡失败（若由 systemd 运行请确保 RestrictAddressFamilies 含 AF_NETLINK）：{}",
+                    e
+                );
+            }
+            #[cfg(target_os = "linux")]
+            for (name, v4) in linux_ioctl_ipv4_ifaces() {
+                if !allow_virtual && is_virtual_or_vpn_iface(&name) {
+                    continue;
+                }
                 if !v4.is_loopback() && v4.is_private() && !out.iter().any(|(_, a)| *a == v4) {
-                    out.push((Some(i.name), v4));
+                    out.push((Some(name), v4));
                 }
             }
         }
@@ -3093,5 +3172,31 @@ tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!conn_alive(Some(&server)), "对端关闭后 conn_alive 应返回 false");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ioctl_ifaces_covers_loopback_and_lan() {
+        let ioctl_list = linux_ioctl_ipv4_ifaces();
+        assert!(
+            ioctl_list.iter().any(|(_, ip)| *ip == std::net::Ipv4Addr::LOCALHOST),
+            "SIOCGIFCONF 兜底枚举应至少包含 127.0.0.1: {ioctl_list:?}"
+        );
+        if let Ok(ifaces) = if_addrs::get_if_addrs() {
+            for iface in ifaces {
+                if is_virtual_or_vpn_iface(&iface.name) {
+                    continue;
+                }
+                if let std::net::IpAddr::V4(v4) = iface.ip() {
+                    if !v4.is_loopback() && v4.is_private() {
+                        assert!(
+                            ioctl_list.iter().any(|(_, ip)| *ip == v4),
+                            "SIOCGIFCONF 兜底应覆盖物理局域网地址 {v4}（{}）: {ioctl_list:?}",
+                            iface.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

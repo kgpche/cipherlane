@@ -316,3 +316,34 @@ fn launcher_skips_tray_step_without_pgrep_or_tray_binary() {
         assert_app_log_quiet(&f, what);
     }
 }
+
+/// Linux getifaddrs() 依赖 NETLINK_ROUTE（AF_NETLINK）：systemd 单元若配置了
+/// RestrictAddressFamilies 却漏掉 AF_NETLINK，开机后服务会永远枚举不到局域网网卡、
+/// 只监听 127.0.0.1 且 /api/version 持续返回 lan:null。
+#[test]
+fn systemd_unit_allows_netlink_for_lan_discovery() {
+    let package_sh = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("cipherlane-rs 应位于仓库根目录下")
+        .join("build/package.sh");
+    let text =
+        fs::read_to_string(&package_sh).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", package_sh.display()));
+    let marker = "cipherlane.service\" << 'UNIT'";
+    let start = text
+        .lines()
+        .position(|line| line.ends_with(marker))
+        .unwrap_or_else(|| panic!("{} 里找不到 systemd unit heredoc", package_sh.display()));
+    let unit: Vec<&str> = text.lines().skip(start + 1).take_while(|&l| l != "UNIT").collect();
+    let line = unit
+        .iter()
+        .find(|l| l.trim_start().starts_with("RestrictAddressFamilies="))
+        .expect("cipherlane.service 应声明 RestrictAddressFamilies=");
+    let families: Vec<&str> = line
+        .split_once('=')
+        .map(|(_, v)| v.split_whitespace().collect())
+        .unwrap_or_default();
+    assert!(
+        families.contains(&"AF_NETLINK"),
+        "cipherlane.service 的 RestrictAddressFamilies 必须包含 AF_NETLINK，否则开机后无法发现局域网网卡: {line}"
+    );
+}

@@ -10,7 +10,7 @@
 
 [English](README.md) | 简体中文
 
-![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.3-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2094-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
+![CI](https://github.com/kgpche/cipherlane/actions/workflows/ci.yml/badge.svg) ![version](https://img.shields.io/badge/version-1.0.4-37d4a0) ![rust](https://img.shields.io/badge/rust-stable-dea584) ![tests](https://img.shields.io/badge/tests-cargo%20test%2096-f9ab00) ![license](https://img.shields.io/badge/license-MIT-8291b0)
 
 </div>
 
@@ -247,6 +247,11 @@ cargo test  --release --manifest-path cipherlane-rs/Cargo.toml --test screenshot
 - **packaging**（仅 Linux）：真跑 deb 里随包分发的桌面启动器——从 `build/package.sh` 原样抽出正文交给 `/bin/sh`，PATH 上全是替身命令（不碰真实的服务器、托盘和浏览器）：托盘不在时拉起、已在跑时不重复拉、没有 `pgrep` / 托盘程序时静默跳过
 
 ## 更新日志
+
+**v1.0.4**（2026-12-07，修复开机 systemd 下局域网监听失效与托盘误开未监听地址）
+- **修复：重启电脑后 systemd 启动的服务只监听 `127.0.0.1`，但托盘显示正常且点「打开主页」无法访问。** 原 `cipherlane.service` 的 `RestrictAddressFamilies` 未包含 `AF_NETLINK`，导致 Linux `getifaddrs()`（`NETLINK_ROUTE`）被沙箱拦截，开机后永远发现不了局域网网卡、`/api/version` 持续返回 `"lan": null`；同时托盘程序在拿到 `"lan": null` 时误用用户态自行枚举的局域网 IP 打开主页，指向了服务端根本未监听的地址。现已在 `cipherlane.service` 放行 `AF_NETLINK`，服务端在 `getifaddrs()` 失败时增加告警与纯 `AF_INET` `ioctl(SIOCGIFCONF)` 兜底，托盘严格遵循 `/api/version` 的 `lan`/`tls`（`lan` 为空时安全退回 `127.0.0.1`）
+- 测试：服务端单元测试新增 `linux_ioctl_ifaces_covers_loopback_and_lan`；`packaging` 套件新增 `systemd_unit_allows_netlink_for_lan_discovery` 守卫
+- 升级：`sudo dpkg -i cipherlane_1.0.4_amd64.deb`
 
 **v1.0.3**（2026-12-04，多网卡全网段直达与传输稳定性增强）
 - **新增：多网卡场景下，扫码访问弹窗、链接模式与控制面板均支持全部物理网卡地址。** `/api/version` 新增 `lans`（此刻确实在监听的全部局域网地址，带 `wifi` / `wired` / `other` 类型标注；原 `lan` 字段不变）。本机同时接入有线与 Wi-Fi/热点时，首页「扫码访问」弹窗、链接模式发送页（`#link-nets`）和控制面板 `/panel` 都会列出全部监听网卡；点击可即时切换链接与二维码的 host 而不中断当前加密房间，扫码弹窗默认优先选中已有在线设备的网段并每 3 秒与服务端同步。服务端补齐代理 TUN 虚拟网卡过滤（`Meta` / `clash` / `mihomo` / `sing-box`），默认路由改为按最低 Metric 选取非虚拟物理网卡（macOS/Windows 增加 UDP 兜底）
