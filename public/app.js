@@ -2580,4 +2580,8 @@ window.addEventListener('hashchange', () => {
 $('#me-avatar').innerHTML = Avatar.placeholder(36) // 中性占位，拿到真实 IP 后由 syncMeCard 更新
 heartbeat().then(refreshDevices)
 setInterval(() => { heartbeat().then(refreshDevices) }, 5000)
+// 后台标签页切回前台时立即同步心跳与设备列表（无需等下一个 5s 定时器）
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) heartbeat().then(refreshDevices)
+})
 pollOffers()

@@ -871,7 +871,12 @@ fn pull_chunk(world: &Arc<World>, room: &Arc<Room>, ip: &str, i: u64, resume: bo
 }
 
 // ---------- 邀请长轮询 ----------
-fn wait_offers(world: &Arc<World>, ip: &str, peer_tcp: Option<&TcpStream>) -> Result<Vec<serde_json::Value>, ()> {
+fn wait_offers(
+    world: &Arc<World>,
+    ip: &str,
+    dev: &Arc<Device>,
+    peer_tcp: Option<&TcpStream>,
+) -> Result<Vec<serde_json::Value>, ()> {
     let deadline = Instant::now() + LONGPOLL;
     let mut guard: Option<LongpollGuard> = None;
     let mut m = world.offers_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -887,6 +892,10 @@ fn wait_offers(world: &Arc<World>, ip: &str, peer_tcp: Option<&TcpStream>) -> Re
         if !conn_alive(peer_tcp) {
             return Ok(vec![]);
         }
+        // 长轮询（25s）长于 DEVICE_TTL_MS（20s）：后台标签页定时器被浏览器限频时，
+        // 只要 /api/offers 的 TCP 连接仍存活（由 conn_alive 每 1s 探活确认），就顺手续期
+        // last_seen，避免设备按「在线 20s → 消失 5s」规律循环闪退；断开后 1s 内停止续期。
+        *dev.last_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = now_ms();
         // 即将挂起才占 per-IP 配额（对齐 Node：即时应答不计数），超限 → 429
         if guard.is_none() {
             guard = Some(LongpollGuard::enter(world, ip).ok_or(())?);
@@ -1641,7 +1650,7 @@ fn handle(mut req: tiny_http::Request, ctx: &Arc<Ctx>) {
         if !pending_offers_for(w, &ip).is_empty() {
             return json_resp(req, 200, serde_json::json!({ "offers": pending_offers_for(w, &ip) }).to_string());
         }
-        match wait_offers(w, &ip, req.peer_tcp().as_deref()) {
+        match wait_offers(w, &ip, &dev, req.peer_tcp().as_deref()) {
             Ok(list) => json_resp(req, 200, serde_json::json!({ "offers": list }).to_string()),
             Err(()) => json_resp(req, 429, "{\"error\":\"too-many-polls\",\"retry\":1}".into()),
         }
@@ -3172,6 +3181,39 @@ tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!conn_alive(Some(&server)), "对端关闭后 conn_alive 应返回 false");
+    }
+
+    #[test]
+    fn wait_offers_keeps_device_alive_while_connected() {
+        let ctx = test_ctx(0);
+        let stale = now_ms().saturating_sub(DEVICE_TTL_MS + 5_000);
+        let dev = Arc::new(Device {
+            ip: "192.168.137.1".into(),
+            id: "dev1".into(),
+            secret: "sec".into(),
+            name: Mutex::new("Chrome · Windows".into()),
+            pub_: Mutex::new("A".repeat(43)),
+            last_seen: Mutex::new(stale),
+        });
+        assert!(!device_alive(&dev), "初始应为过期时间戳");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let w = Arc::clone(&ctx.world);
+        let d = Arc::clone(&dev);
+        let handle = std::thread::spawn(move || wait_offers(&w, "192.168.137.1", &d, Some(&server)));
+        // 挂起期间 conn_alive 确认连接存活后应立即续期 last_seen
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !device_alive(&dev) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(device_alive(&dev), "长轮询连接存活期间应持续续期 last_seen");
+        // 关闭客户端连接后 wait_offers 应在 ALIVE_SLICE 内退出
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+        let res = handle.join().expect("wait_offers 线程不应 panic");
+        assert!(res.is_ok(), "对端关闭应正常返回空列表");
     }
 
     #[cfg(target_os = "linux")]
